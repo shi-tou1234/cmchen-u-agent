@@ -1,6 +1,6 @@
 // 顶栏的两个弹出选择器：模型通道、权限模式；加上输入框上方的「工作区」切换
 // 原生 select 放不下说明文字也不好搜，改成弹出面板：可搜索、可键盘操作、带厂商标记与状态
-import { S, setMode, MODES } from "./state.js";
+import { S, setMode, MODES, findProvider } from "./state.js";
 import { api } from "./api.js";
 import { $, $$, el, esc, icon, toast, hideOverlay, showOverlay } from "./ui.js";
 import { matchPreset } from "./catalog.js";
@@ -83,7 +83,7 @@ export const providerReady = (p) => {
 
 export function renderModelBtn() {
   renderDepthBtn(); // 模型/通道换了，档位列表跟着换（老坑：模型胶囊重画时忘了它）
-  const p = S.providers.find((x) => x.name === S.active) || S.providers[0];
+  const p = activeProvider();
   $("#modelChipWrap").innerHTML = p ? brandChip(p) : `<span class="brand-chip" style="background:var(--hover);color:var(--faint)">?</span>`;
   $("#modelText").textContent = p ? `${p.name}${p.model ? " · " + p.model : ""}` : t("composer.noProvider");
   $("#modelDot").className = "pop-dot " + (p && providerReady(p) ? "ok" : "warn");
@@ -94,7 +94,7 @@ export function renderModelBtn() {
 function renderModelList() {
   const box = $("#modelList");
   // 列表只放能用的通道：没填钥匙的不占地方（当前在用的那颗始终留着，免得它从列表里"消失"）
-  const list = S.providers.map((p, i) => ({ p, i })).filter(({ p }) => providerReady(p) || p.name === S.active);
+  const list = S.providers.map((p, i) => ({ p, i })).filter(({ p }) => providerReady(p) || p === activeProvider());
   const note = $("#popNote");
   if (note) {
     const hiddenN = S.providers.length - list.length;
@@ -132,15 +132,23 @@ function markActive(box, i) {
   $$(".pop-item", box).forEach((b) => b.classList.toggle("cur", Number(b.dataset.i) === i));
 }
 
+let pickingProvider = false;
 async function pickProvider(i) {
   const p = S.providers[i];
-  if (!p) return;
-  S.active = p.id || p.name; // 引用跟 id 走（评审 #1）
-  renderModelBtn();
-  closeAll();
-  try { await api.saveSettings({ active: S.active }); } catch (e) { toast(e.message, "err"); }
-  window.dispatchEvent(new CustomEvent("ua:model-change", { detail: { name: p.name } }));
-  toast("已切到 " + p.name, "ok");
+  if (!p || pickingProvider) return false;
+  pickingProvider = true;
+  try {
+    const st = await api.saveSettings({ active: p.id || p.name });
+    S.providers = st.providers;
+    S.active = st.active;
+    S.provider = st.active;
+    renderModelBtn();
+    closeAll();
+    window.dispatchEvent(new CustomEvent("ua:model-change", { detail: { name: p.name, id: st.active } }));
+    toast("已切到 " + p.name, "ok");
+    return true;
+  } catch (e) { toast(e.message, "err"); return false; }
+  finally { pickingProvider = false; }
 }
 
 /* ---------- 工作区切换（输入框上方那颗胶囊） ----------
@@ -268,7 +276,7 @@ function filterList(popSel, q) {
 
 /* ---------- 思考深度（输入框那一行的胶囊） ---------- */
 function activeProvider() {
-  return S.providers.find((x) => x.name === S.active) || S.providers[0] || null;
+  return findProvider(S.providers, S.active) || S.providers[0] || null;
 }
 
 async function depthInfoOf(p) {
@@ -321,18 +329,23 @@ function renderDepthList(p, levels, cur) {
 
 async function pickDepth(level) {
   const p = activeProvider();
-  if (!p) return;
-  if (level) p.thinkDepth = level;
-  else delete p.thinkDepth;
-  closeAll();
-  renderDepthBtn();
+  if (!p || pickingProvider) return;
+  pickingProvider = true;
   try {
     // 与设置面板同一条路：把 providers 整份交上去（钥匙是掩码，服务端不会覆盖真钥匙）
-    await api.saveSettings({ providers: S.providers.map((x) => ({ ...x })), active: S.active });
+    const providers = S.providers.map((x) => {
+      const draft = { ...x };
+      if (x === p) { if (level) draft.thinkDepth = level; else delete draft.thinkDepth; }
+      return draft;
+    });
+    const st = await api.saveSettings({ providers, active: S.active });
+    S.providers = st.providers;
+    closeAll();
+    renderDepthBtn();
     toast(level ? "思考深度：" + depthLabel(level) : "思考深度：默认（跟着模型）", "ok");
   } catch (e) {
     toast(e.message || "没存上", "err");
-  }
+  } finally { pickingProvider = false; }
 }
 
 export function openDepthPop() { openPop("#depthBtn", "#depthPop"); }

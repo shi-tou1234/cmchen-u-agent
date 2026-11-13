@@ -279,6 +279,10 @@ export async function handleRequest(req, res) {
       const b = await readBody(req);
       const patch = {};
       if (Array.isArray(b.providers)) {
+        if (!b.providers.length || b.providers.some((p) => !p || typeof p !== "object" || !String(p.name || "").trim())) return sendJson(res, 400, { error: "至少保留一条有名称的模型通道" });
+        const names = b.providers.map((p) => p.name);
+        const ids = b.providers.map((p) => p.id).filter(Boolean);
+        if (new Set(names).size !== names.length || new Set(ids).size !== ids.length) return sendJson(res, 400, { error: "模型通道的名称或 ID 不能重复" });
         const cur = loadState();
         // 通道身份看 id（评审 #1）：改名的通道靠 id 认出是原来那条，钥匙原样保留；
         // 老前端/老数据只报名字的，退回按名字认。key 字段为掩码时保留原值
@@ -288,9 +292,12 @@ export async function handleRequest(req, res) {
         });
       }
       if (b.active !== undefined) patch.active = b.active;
+      if (b.active && !findProvider({ providers: patch.providers || loadState().providers }, b.active)) {
+        return sendJson(res, 400, { error: "所选模型通道不存在，请重新选择" });
+      }
       if (b.workspace !== undefined) {
         patch.workspace = path.resolve(String(b.workspace).trim());
-        if (!fs.existsSync(patch.workspace)) return sendJson(res, 400, { error: `工作区目录不存在：${patch.workspace}` });
+        if (!String(b.workspace).trim() || !fs.existsSync(patch.workspace) || !fs.statSync(patch.workspace).isDirectory()) return sendJson(res, 400, { error: "工作区目录不存在或不是文件夹：" + patch.workspace });
       }
       if (b.searchKeys !== undefined) patch.searchKeys = b.searchKeys;
       if (b.extraRoots !== undefined) {

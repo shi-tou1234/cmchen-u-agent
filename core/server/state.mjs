@@ -1,12 +1,14 @@
 // 设置状态：config.json / settings.json 读写与掩码、模型窗口与预算
 // （2026-10-15 从 server.mjs 拆出；一个功能一个文件）
 import fs from "node:fs";
+import { resolveEnvironment } from "../environment.mjs";
 import { modelInfo, budgetOfModel, reasoningDepths } from "../model-windows.mjs";
 import { DEFAULT_AUTO_APPROVE } from "../modes.mjs";
 import { normalizeVoice } from "../persona.mjs";
 import { genId, readJson, writeJson } from "../util.mjs";
-import { CONFIG, DEFAULT_KEEP_TOKENS, EXAMPLE, MASK, SETTINGS, defaultProviders, vaultLoad, vaultSave } from "./runtime.mjs";
+import { CONFIG, DEFAULT_KEEP_TOKENS, EXAMPLE, LOCK, MASK, SETTINGS, UA_HOME, defaultProviders, vaultLoad, vaultSave } from "./runtime.mjs";
 let stateCache = null; // 每个请求都读盘 + 解密 vault 太亏（U 盘上尤其费时）；saveState 写盘后置空
+let workspaceNotice = null;
 
 // 通道稳定 ID（评审 #1）：名字只是展示名，可随便改；钥匙、当前通道、轻量通道全部按 id 关联。
 // 老配置没有 id → 载入时补一个并当场写回 config.json（不含钥匙），id 从此不再漂移。
@@ -31,6 +33,12 @@ function loadState() {
   const base = readJson(CONFIG, null) || readJson(EXAMPLE, null) || {};
   const vault = vaultLoad();
   const settings = readJson(SETTINGS, {});
+  const location = resolveEnvironment(settings, { home: UA_HOME, previousHostname: settings.environment ? "" : readJson(LOCK, {})?.host || "" });
+  if (location.changed) workspaceNotice = { previous: settings.workspace || "", current: location.workspace };
+  if (location.changed || location.moved || !settings.environment) {
+    try { writeJson(SETTINGS, { ...settings, workspace: location.workspace, extraRoots: location.extraRoots, environment: location.environment }); }
+    catch (e) { console.error("[u-agent] 环境路径更新未能写盘：", e.message); }
+  }
   const raw = base.providers || defaultProviders();
   const providers = withIds(raw).map((p) => ({
     ...p,
@@ -45,8 +53,10 @@ function loadState() {
   const built = {
     providers,
     active: resolveRef(base.active || settings.active || "", providers) || providers[0]?.id || "",
-    workspace: settings.workspace || "",
-    extraRoots: Array.isArray(settings.extraRoots) ? settings.extraRoots.filter(Boolean).map(String) : [], // 额外可访问的目录（和主工作区同等对待）
+    workspace: location.workspace,
+    extraRoots: location.extraRoots,
+    environment: location.environment,
+    workspaceNotice,
     proxy: String(settings.proxy || ""), // 联网工具用的 HTTP 代理（空 = 直连）
     searchKeys: vault.searchKeys || {},
     autoApprove: { ...DEFAULT_AUTO_APPROVE, ...(settings.autoApprove || {}), actions: { ...DEFAULT_AUTO_APPROVE.actions, ...((settings.autoApprove || {}).actions || {}) } },
@@ -93,7 +103,8 @@ function saveState(patch) {
   // 双键写入：id 是主键，名字键是给「旧版本应用 / 旧数据」兜底的——任何一个方向升级都不丢钥匙
   for (const p of providers) if (p.secret) { vault.providers[p.id] = p.secret; if (p.name) vault.providers[p.name] = p.secret; }
   vaultSave(vault);
-  writeJson(SETTINGS, { workspace, active, autoApprove, assist, autoCompactAt, keepTokens, checks, extraRoots, proxy, voice });
+  if (patch.workspace !== undefined) workspaceNotice = null;
+  writeJson(SETTINGS, { workspace, active, autoApprove, assist, autoCompactAt, keepTokens, checks, extraRoots, proxy, voice, environment: cur.environment });
   stateCache = null; // 写盘了，缓存作废
   return loadState();
 }

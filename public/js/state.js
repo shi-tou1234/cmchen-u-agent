@@ -49,12 +49,12 @@ export const S = {
   sending: false,
   mode: localStorage.getItem("ua_mode") || "confirm",
   providers: [],      // 已配好的通道（设置里来的）
-  active: "",         // 当前使用的通道名
+  active: "",         // 当前通道的稳定 ID（兼容旧名称）
   provider: "",
   workspace: "",
   budget: { chars: 0, tokens: 0, limitTokens: 0, windowTokens: 0, pct: 0, over: false, warn: false },
   context: null,         // 当前通道的模型窗口信息 {windowTokens, limitTokens, source, model}
-  tokens: { input: 0, output: 0 },
+  tokens: { input: 0, output: 0, cached: 0 },
   plan: null,
   lastSent: null,
   autoApprove: { ...DEFAULT_AUTO_APPROVE }, // 细粒度放行开关（设置里来的）
@@ -72,4 +72,8 @@ export const S = {
 export function setMode(m) {
   S.mode = m;
   localStorage.setItem("ua_mode", m);
+}
+
+export function findProvider(providers, key) {
+  return providers.find((p) => p.id === key) || providers.find((p) => p.name === key) || null;
 }

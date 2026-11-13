@@ -78,6 +78,10 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
       let roundThink = "";
       let thinkMs = 0;
       let ended = null;
+      let firstTokenAt = 0;
+      let lastTokenAt = 0;
+      const requestAt = Date.now();
+      yield { type: "generation_start", at: requestAt };
       // 缓存命门的两个约定（改前先读 core/agent/prompt.mjs 顶部的说明）：
       //   ① 系统提示词每步都重算，但只放"基本不变"的东西 —— 跨轮逐字节一致；
       //   ② 会变的那段（计划/模式/记忆/时间）由 turnReminder 贴在最新一条用户消息后面，
@@ -88,14 +92,18 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
       while (true) {
         const { value: ev, done } = await stream.next();
         if (done) break;
+        if (["text", "reasoning", "tool_start", "tool_delta"].includes(ev.type) && (ev.delta || ev.type === "tool_start")) {
+          lastTokenAt = Date.now();
+          if (!firstTokenAt) firstTokenAt = lastTokenAt;
+        }
         if (ev.type === "text") {
           roundText += ev.delta;
-          yield { type: "assistant_delta", delta: ev.delta };
+          yield { type: "assistant_delta", delta: ev.delta, at: lastTokenAt };
         } else if (ev.type === "reasoning") {
           // 模型的思考过程：流给界面看（不塞进上下文，也不回传给模型）
           if (!roundThink) thinkMs = Date.now();
           roundThink += ev.delta;
-          yield { type: "reasoning_delta", delta: ev.delta };
+          yield { type: "reasoning_delta", delta: ev.delta, at: lastTokenAt };
         } else if (ev.type === "usage") {
           yield ev; // 透传用量给界面/服务端累计
         } else if (ev.type === "reconnecting") {
@@ -107,6 +115,7 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
         }
       }
       if (!ended) throw new Error("模型流意外中断");
+      yield { type: "generation_end", firstAt: firstTokenAt, lastAt: lastTokenAt, requestAt };
       if (roundThink) yield { type: "reasoning", text: truncate(roundThink, 8000), ms: thinkMs ? Date.now() - thinkMs : 0 };
       const thinkForHistory = ended.thinking || null; // anthropic 开了思考，下一轮必须原样带回去（含签名）
       if (roundText || thinkForHistory) yield { type: "assistant_message", text: roundText || "", ...(thinkForHistory ? { thinking: thinkForHistory } : {}) };

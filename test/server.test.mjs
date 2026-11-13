@@ -5,7 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { REPO, makeHome, mockUpstream, tmpDir } from "./helpers.mjs";
+import { REPO, makeHome, mockUpstream, tmpDir, sse } from "./helpers.mjs";
 
 const PORT = 3817 + Math.floor(Math.random() * 500);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -128,6 +128,53 @@ test("健康检查：工具已加载（免解锁）", async () => {
   const j = await (await fetch(`${BASE}/api/health`)).json();
   assert.equal(j.ok, true);
   assert.ok(j.tools >= 19, `工具应有 19 个，实际 ${j.tools}`);
+});
+
+test("模型回归：保存 DeepSeek 后按 ID 切换，连两轮真实路由与用量都正确", async (t) => {
+  const up = await mockUpstream((req, res) => {
+    sse(res, [
+      { choices: [{ delta: { content: "DeepSeek 已连接" } }] },
+      { usage: { prompt_tokens: 1000, completion_tokens: 20, prompt_cache_hit_tokens: 800, prompt_cache_miss_tokens: 200 } },
+      { usage: { prompt_tokens: 1000, completion_tokens: 20, prompt_cache_hit_tokens: 800, prompt_cache_miss_tokens: 200 } },
+      { choices: [{ delta: {}, finish_reason: "stop" }] },
+    ]);
+  });
+  t.after(() => up.close());
+  const original = (await jjson("/api/settings")).json;
+  try {
+    const added = await postSettings({ providers: [...original.providers.filter((p) => p.name !== "DeepSeek"), { name: "DeepSeek", protocol: "openai-chat", baseURL: up.url, model: "deepseek-chat", secret: "test-ds" }] });
+    assert.equal(added.status, 200, JSON.stringify(added.json));
+    const ds = added.json.providers.find((p) => p.name === "DeepSeek");
+    assert.ok(ds.id);
+    const selected = await postSettings({ active: ds.id });
+    assert.equal(selected.json.active, ds.id);
+    const sid = "s-provider-regression";
+    for (let i = 0; i < 2; i++) {
+      const r = await chat({ sessionId: sid, provider: ds.id, message: { text: "你好" }, mode: "readonly" });
+      assert.equal(r.status, 200);
+      assert.equal(r.events.find((e) => e.type === "session").providerId, ds.id);
+      assert.match(r.events.find((e) => e.type === "done").text, /DeepSeek 已连接/);
+      const usage = r.events.filter((e) => e.type === "usage").at(-1);
+      assert.deepEqual({ input: usage.input, output: usage.output, cached: usage.cached, cacheKnown: usage.cacheKnown, outputKnown: usage.outputKnown }, { input: 1000, output: 20, cached: 800, cacheKnown: true, outputKnown: true });
+      const timing = r.events.find((e) => e.type === "generation_end");
+      assert.ok(timing.firstAt >= timing.requestAt && timing.lastAt >= timing.firstAt);
+      assert.equal(r.events.filter((e) => e.type === "done").length, 1);
+    }
+    assert.ok(up.requests.every((r) => r.body.model === "deepseek-chat"));
+    assert.ok(up.requests.every((r) => r.headers.authorization === "Bearer test-ds"));
+  } finally { await postSettings({ providers: original.providers, active: original.active }); }
+});
+
+test("设置回归：非法通道和非目录工作区明确拒绝，不静默回退 Mock", async () => {
+  const original = (await jjson("/api/settings")).json;
+  for (const patch of [
+    { active: "missing-provider" }, { providers: [] },
+    { providers: [original.providers[0], original.providers[0]] },
+    { workspace: path.join(HOME, "server.mjs") }, { workspace: "" },
+  ]) assert.equal((await postSettings(patch)).status, 400, JSON.stringify(patch));
+  const invalid = await chat({ provider: "missing-provider", message: { text: "你好" } });
+  assert.equal(invalid.status, 400);
+  assert.equal((await jjson("/api/settings")).json.active, original.active);
 });
 
 test("验收L：未解锁 401、错密码 403、改密码流程", async () => {

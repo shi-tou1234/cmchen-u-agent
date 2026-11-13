@@ -2,6 +2,7 @@
 // （2026-10-15 从 core/providers.mjs 拆出；一个功能一个文件）
 import { outLimitOf, thinkingBudgetOf } from "./thinking.mjs";
 import { assertOk, endpoint, postStream, sseLines } from "./http.mjs";
+import { usageTracker } from "./usage.mjs";
 // 最后一块是不是主循环贴的 reminder（那段以 <system-reminder> 开头）
 function m_lastIsReminder(blocks) {
   const last = blocks[blocks.length - 1];
@@ -90,6 +91,7 @@ async function* streamAnthropic(provider, messages, tools, signal) {
   }
   await assertOk(res, provider);
   const calls = new Map(); // index → {id, name, args}
+  const trackUsage = usageTracker("anthropic");
   let stop = "stop";
   let curTool = null;
   const thinkBlocks = []; // 按序收集每个 thinking 块（{text, signature}）
@@ -129,7 +131,7 @@ async function* streamAnthropic(provider, messages, tools, signal) {
       inThinking = false;
       curThink = null;
     } else if (type === "message_delta") {
-      if (j.usage) yield { type: "usage", input: 0, output: j.usage.output_tokens || 0 };
+      if (j.usage) yield trackUsage(j.usage);
       if (j.delta?.stop_reason === "tool_use") stop = "tool_calls";
       else if (j.delta?.stop_reason === "end_turn") stop = "stop";
     } else if (type === "message_start") {
@@ -137,9 +139,7 @@ async function* streamAnthropic(provider, messages, tools, signal) {
         // Anthropic 的 input_tokens **不含**缓存命中/写入的 token（cache_read / cache_creation 是分开报的）；
         // 而 OpenAI 的 prompt_tokens 是含的。要跟别家一个口径（也为了「缓存占比 = cached/input」算得对），
         // 这里把三者加起来当 input（ZCode 的 context-cache-hit-rate.md 也强调过这个分母坑）
-        const u = j.message.usage;
-        const cachedRead = u.cache_read_input_tokens || 0;
-        yield { type: "usage", input: (u.input_tokens || 0) + cachedRead + (u.cache_creation_input_tokens || 0), output: 0, cached: cachedRead };
+        yield trackUsage(j.message.usage);
       }
     } else if (type === "error") {
       yield { type: "error", message: j.error?.message || "anthropic 流失败" };

@@ -5,6 +5,7 @@ import { $, $$, askConfirm, el, esc, icon, md, toast, kb, tok, relTime } from ".
 import { renderModelBtn, renderModeBtn, renderDepthBtn, cycleMode, openModelPop, openModePop, openDepthPop, providerReady, pickDepthByValue, pickProviderByName, pickWorkspace, depthLevels } from "./picker.js";
 import { t, getLang } from "./i18n.js";
 import { ping, askPermission } from "./notify.js";
+import { createGenerationStats, recordGeneration, finishGeneration, generationMetrics } from "./metrics.js";
 import { pref, applyTheme } from "./theme.js";
 
 const taskLabel = (it) => (getLang() === "en" && it.tEn ? it.tEn : it.t);
@@ -125,18 +126,6 @@ function scrollEnd(force) {
   }
 }
 
-// 前端版 token 估算（与 core/context.mjs 的 estTokens 同口径：中日韩 1 字≈1 token，其余 3.6 字≈1）
-const CJK_RE = /[\u2E80-\uD7FF\uF900-\uFAFF\uFF00-\uFFEF]/;
-function estApprox(s) {
-  let cjk = 0;
-  let n = 0;
-  for (const ch of String(s || "")) {
-    n++;
-    if (CJK_RE.test(ch)) cjk++;
-  }
-  return cjk + (n - cjk) / 3.6;
-}
-
 const scale = (chars) => (chars >= 1000 ? (chars / 1000).toFixed(1) + "k 字" : chars + " 字");
 /* ================= 发送 / SSE ================= */
 export async function sendMessage(text, opts = {}) {
@@ -209,15 +198,8 @@ export async function sendMessage(text, opts = {}) {
   // 生成统计（首字延迟 / 速度 / 缓存命中），done 时算总账
   // genMs 只累计「模型真在吐字」的段落：assistant_message 定稿即封段——
   // 多步轮次里的工具等待不能算进速度，否则 tok/s 会被工具耗时稀释得离谱
-  const stats = {
-    t0: Date.now(),
-    firstAt: 0,
-    chars: 0,
-    estTok: 0,
-    genMs: 0,
-    segStart: 0,
-    startUsage: { input: S.tokens.input || 0, output: S.tokens.output || 0, cached: S.tokens.cached || 0 },
-  };
+  const stats = createGenerationStats();
+  S.tokens = { input: 0, output: 0, cached: 0 };
   runStats = stats; // 顶栏「运行中」芯片实时显示首字与速度
 
   try {
@@ -333,11 +315,25 @@ function handleEvent(ev, c) {
       renderGoalChip();
       if (ev.budget) { S.budget = ev.budget; }
       if (ev.context) S.context = ev.context; // 这个模型的窗口多大、数据从哪来
-      if (ev.provider) S.provider = ev.provider;
+      if (ev.providerId || ev.provider) S.provider = ev.providerId || ev.provider;
+      if (c.stats && ev.startedAt) c.stats.t0 = ev.startedAt;
       S.onSessionTouched && S.onSessionTouched();
       break;
-    case "usage": S.tokens = { input: ev.input, output: ev.output, cached: ev.cached || 0 }; break;
-    case "stream_end": S.runId = null; break; // 这一轮结束了：旧 runId 从此失效
+    case "usage":
+      S.tokens = { input: ev.input || 0, output: ev.output || 0, cached: ev.cached || 0, cacheKnown: ev.cacheKnown === true, outputKnown: ev.outputKnown === true };
+      if (c.stats) c.stats.usage = S.tokens;
+      break;
+    case "generation_start":
+      if (c.stats) finishGeneration(c.stats);
+      break;
+    case "generation_end":
+      if (c.stats) finishGeneration(c.stats, ev);
+      break;
+    case "stream_end":
+      S.runId = null;
+      if (c.stats?.segStart) finishGeneration(c.stats);
+      addRoundStats(c.stats);
+      break;
     case "user":
       // 复核3#2：重放路径要恢复本轮的用户气泡（历史快照已把在跑的轮次裁掉）；
       // 首次发送已在本地渲染过这条，不能再加一遍
@@ -370,10 +366,7 @@ function handleEvent(ev, c) {
     case "assistant_delta": {
       clearReconnect(c); // 有内容进来了 = 重连成功
       if (c.stats) {
-        if (!c.stats.firstAt) c.stats.firstAt = Date.now();
-        if (!c.stats.segStart) c.stats.segStart = Date.now(); // 新一段「吐字」开始
-        c.stats.chars += (ev.delta || "").length;
-        c.stats.estTok += estApprox(ev.delta);
+        recordGeneration(c.stats, ev.delta, ev.at || Date.now());
         ensureLiveStats(c.stats); // 实时统计行：边写边滚
       }
       // 开始出正文了：把这一轮的思考块收起来，并让下一轮可以再开一块（mutate，不能整个替换，否则共享状态断了）
@@ -397,10 +390,7 @@ function handleEvent(ev, c) {
     case "reasoning_delta": {
       clearReconnect(c);
       if (c.stats) {
-        if (!c.stats.firstAt) c.stats.firstAt = Date.now(); // 思考也算「首字」（模型开始干活了）
-        if (!c.stats.segStart) c.stats.segStart = Date.now();
-        c.stats.chars += (ev.delta || "").length; // 思考的字也算进「字/秒」兜底口径
-        c.stats.estTok += estApprox(ev.delta);
+        recordGeneration(c.stats, ev.delta, ev.at || Date.now());
         ensureLiveStats(c.stats);
       }
       if (!showThinking()) break;
@@ -438,8 +428,7 @@ function handleEvent(ev, c) {
       clearReconnect(c);
       if (c.stats?.segStart) {
         // 这一步的正文定稿：封段（之后的等待是工具时间，不算生成）
-        c.stats.genMs += Date.now() - c.stats.segStart;
-        c.stats.segStart = 0;
+        finishGeneration(c.stats);
       }
       if (c.think.node) {        finishThink(c.think.node, c.think.text, Date.now() - c.think.started);
         clearInterval(c.think.timer);
@@ -490,7 +479,6 @@ function handleEvent(ev, c) {
       if (empty) node.remove();
       else finishAi(node, ev.text || c.getFull() || "（没有输出）");
       if (S.changes.length) { addChanges(S.changes); S.changes = []; }
-      addRoundStats(c.stats); // 首字 / 速度 / 缓存命中：跑完在最后挂一行小字（改动卡之后）
       if (ev.stopped) toast(ev.text || "已中止", "err");
       // 人要是切走了就喊一声：这一轮跑完了（页面在前台则不打扰）
       ping("这一轮跑完了", String(ev.text || c.getFull() || "").replace(/\s+/g, " ").slice(0, 90));
@@ -1060,17 +1048,11 @@ function addResultCard(r) {
 let liveStatsEl = null;
 let liveStatsTimer = null;
 function liveStatsCompute(stats) {
-  const genMs = (stats.genMs || 0) + (stats.segStart ? Date.now() - stats.segStart : 0);
-  const genSec = Math.max(0.4, genMs / 1000);
-  const roundOut = Math.max(0, (S.tokens.output || 0) - stats.startUsage.output);
-  const est = roundOut > 0 ? roundOut : stats.estTok;
-  const approx = roundOut > 0 ? "" : "≈";
-  const tps = est / genSec;
-  const parts = ["生成中", `${approx}${Math.round(est)} tok`, `${approx}${tps.toFixed(tps >= 100 ? 0 : 1)} tok/s`, genSec < 10 ? genSec.toFixed(1) + "s" : Math.round(genSec) + "s"];
-  const roundIn = Math.max(0, (S.tokens.input || 0) - stats.startUsage.input);
-  const roundCached = Math.max(0, (S.tokens.cached || 0) - stats.startUsage.cached);
-  // 占比封顶 100%（口径已在服务端归一；这里再兜一道，免得个别网关的数字让人看到 157% 这种迷惑值）
-  if (roundIn > 0 && roundCached > 0) parts.push(`缓存 ${Math.min(100, Math.round((roundCached / roundIn) * 100))}%`);
+  const m = generationMetrics(stats);
+  const parts = ["生成中", "≈" + Math.round(m.output) + " tok"];
+  if (m.tps !== null) parts.push("≈" + m.tps.toFixed(m.tps >= 100 ? 0 : 1) + " tok/s");
+  parts.push(m.seconds.toFixed(1) + "s");
+  if (m.cachePct !== null) parts.push("缓存 " + m.cachePct + "%");
   return parts.join(" · ");
 }
 function ensureLiveStats(stats) {
@@ -1092,20 +1074,17 @@ function addRoundStats(stats) {
     return;
   }
   const node = [...colEl().querySelectorAll(".msg.assistant")].at(-1);
-  const genMs = (stats.genMs || 0) + (stats.segStart ? Date.now() - stats.segStart : 0);
-  const genSec = Math.max(0.5, genMs / 1000);
-  const ttft = (stats.firstAt - stats.t0) / 1000;
-  const roundOut = Math.max(0, (S.tokens.output || 0) - stats.startUsage.output);
-  const roundIn = Math.max(0, (S.tokens.input || 0) - stats.startUsage.input);
-  const roundCached = Math.max(0, (S.tokens.cached || 0) - stats.startUsage.cached);
-  const tps = roundOut > 0 ? roundOut / genSec : 0;
-  const cps = stats.chars / genSec;
+  const m = generationMetrics(stats, true);
+  const genSec = m.seconds;
+  const ttft = m.ttft;
   const parts = [
     `首字 ${ttft < 10 ? ttft.toFixed(1) : Math.round(ttft)}s`,
     `生成 ${genSec < 10 ? genSec.toFixed(1) : Math.round(genSec)}s`,
   ];
-  parts.push(tps >= 1 ? `${tps.toFixed(tps >= 100 ? 0 : 1)} tok/s` : `约 ${Math.max(1, Math.round(cps))} 字/s`);
-  if (roundIn > 0 && S.tokens.cached) parts.push(`缓存命中 ${Math.min(100, Math.round((roundCached / roundIn) * 100))}%`);
+  parts.push((m.approx ? "≈" : "") + Math.round(m.output) + " tok");
+  if (m.tps !== null) parts.push((m.approx ? "≈" : "") + m.tps.toFixed(m.tps >= 100 ? 0 : 1) + " tok/s");
+  else parts.push("生成时间过短，暂不计速");
+  if (m.cachePct !== null) parts.push("缓存命中 " + m.cachePct + "%");
   const strip = liveStatsEl?.isConnected ? liveStatsEl : el(`<div class="gen-stats"></div>`);
   strip.classList.remove("live");
   strip.textContent = parts.join(" · ");
@@ -1720,8 +1699,8 @@ export function renderUsage() {
   compact.disabled = !tokens;
 
   const total = S.tokens.input + S.tokens.output;
-  const cachePct = S.tokens.cached && S.tokens.input ? Math.min(100, Math.round((S.tokens.cached / S.tokens.input) * 100)) : 0;
-  $("#usage").textContent = total ? `本轮 ${total} tokens` + (cachePct ? ` · 缓存 ${cachePct}%` : "") : "";
+  const cachePct = S.tokens.cacheKnown && S.tokens.input ? Math.min(100, Math.round((S.tokens.cached / S.tokens.input) * 100)) : null;
+  $("#usage").textContent = total ? `本轮 ${total} tokens` + (cachePct !== null ? ` · 缓存 ${cachePct}%` : "") : "";
   // 模式芯片以 S.mode 为准：状态条一刷新就顺带对齐（服务端中途改档、Ctrl+Shift+M、/mode 都覆盖到）
   if (lastRenderedMode !== S.mode) {
     lastRenderedMode = S.mode;
@@ -1781,8 +1760,8 @@ function renderRunChip() {
     const st = runStats;
     if (st?.firstAt) {
       text += " · 首字 " + ((st.firstAt - st.t0) / 1000).toFixed(1) + "s";
-      const genMs = (st.genMs || 0) + (st.segStart ? Date.now() - st.segStart : 0); // 同口径：只算吐字段落
-      if (genMs > 400) text += " · ~" + Math.round(st.chars / (genMs / 1000)) + " 字/s";
+      const m = generationMetrics(st);
+      if (m.tps !== null) text += " · ≈" + Math.round(m.tps) + " tok/s";
     }
     $("#runText").textContent = text;
   };
@@ -1938,12 +1917,14 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
     tools: new Map(),
     subs: new Map(),
     think: { node: null, text: "", started: 0, timer: null },
-    stats: { t0: Date.now(), firstAt: 0, chars: 0, estTok: 0, genMs: 0, segStart: 0, startUsage: { input: S.tokens.input || 0, output: S.tokens.output || 0, cached: S.tokens.cached || 0 } },
+    stats: createGenerationStats(st.startedAt || Date.now()),
     getStream: () => ensureStream(), // 懒创建：首段内容到达才建节点，回答永远排在用户消息之后（复核5）
     setStream: (n) => (cur = n),
     getFull: () => fullBuf,
     setFull: (t) => (fullBuf = t),
   };
+  runStats = c.stats;
+  S.tokens = { input: 0, output: 0, cached: 0 };
   const ctrl = new AbortController();
   window.__abort = ctrl; // 停止按钮先掐这条读流；服务端那一轮由 abortRun 里的 api.abort 叫停
   try {
@@ -1974,6 +1955,11 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
     }
   } finally {
     stopThink({ think: c.think });
+    runStats = null;
+    clearInterval(liveStatsTimer);
+    liveStatsTimer = null;
+    liveStatsEl?.remove();
+    liveStatsEl = null;
     window.__abort = null;
     S.sending = false;
     setSendUI();
@@ -2138,7 +2124,7 @@ const CMDS = [
   { cmd: "/plan", group: "模型与权限", desc: "切到计划模式：先出计划再动手" },
   { cmd: "/cd", alias: ["/workspace"], group: "模型与权限", desc: "换工作区（打开工作区选择器）" },
   { cmd: "/context", group: "上下文与用量", desc: "看上下文占用（用了多少 / 窗口多大 / 压缩阈值）" },
-  { cmd: "/usage", alias: ["/cost", "/stats"], group: "上下文与用量", desc: "本次会话的用量（输入 / 输出 / 缓存）" },
+  { cmd: "/usage", alias: ["/cost", "/stats"], group: "上下文与用量", desc: "最近一轮的用量（输入 / 输出 / 缓存）" },
   { cmd: "/details", group: "上下文与用量", desc: "展开 / 收起所有工具调用的参数与结果" },
   { cmd: "/thinking", group: "上下文与用量", desc: "显示 / 隐藏模型的思考过程" },
   { cmd: "/init", group: "工作区与代码", desc: "让 agent 通读工作区，生成 AGENTS.md" },
@@ -2346,13 +2332,11 @@ function showContext() {
   toast(lines.join(String.fromCharCode(10)), b.over ? "err" : "ok");
 }
 
-// /usage（对齐 Claude 的 cost/duration：用时 + 分词用量；花费看通道，u-agent 自己不收）
+// /usage：最近一轮的上游用量。
 function showUsage() {
   const t0 = S.tokens || {};
-  const ms = S.usageStart ? Date.now() - S.usageStart : 0;
-  const dur = ms <= 0 ? "刚开" : ms < 60000 ? Math.max(1, Math.round(ms / 1000)) + " 秒" : ms < 3600000 ? Math.round(ms / 60000) + " 分钟" : (ms / 3600000).toFixed(1) + " 小时";
   const lines = [
-    `本次会话：用时 ${dur} · 输入 ${t0.input || 0} / 输出 ${t0.output || 0}${t0.cached ? " / 缓存命中 " + t0.cached : ""}`,
+    `最近一轮：输入 ${t0.input || 0} / 输出 ${t0.output || 0}${t0.cacheKnown ? " / 缓存命中 " + (t0.cached || 0) : "（上游未提供缓存用量）"}`,
     "每轮末尾那行「首字 / 生成 / 缓存命中」是单轮明细；花费取决于你接的通道，u-agent 自己不收费",
   ];
   toast(lines.join(String.fromCharCode(10)), "ok");
@@ -3382,7 +3366,7 @@ export function initChat() {
   window.addEventListener("ua:model-change", () => {
     renderModelBtn(); // 命令面板切模型时，胶囊也要立刻跟着变（原来得刷新页面）
     renderDepthBtn(); // 思考深度的档位列表跟着模型换
-    api.saveSettings({ active: S.active }).catch(() => {});
+    S.provider = S.active;
   });
   // Esc 关确认弹窗交给 app.js 的快捷键链（closeOverlays 第一优先级会把它裁决掉）——
   // 这里不再单独监听，免得出现「这里先 hidden、链条看不到、接着把整轮 abort 掉」的打架。

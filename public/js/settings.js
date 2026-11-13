@@ -1,7 +1,7 @@
 // 设置面板：分类导航 + 分区卡片
 // 模型部分学 OpenCode：预设里存「厂商 → 协议 + 地址 + 候选模型」，用户只做两件事——填钥匙、挑模型
 import { api } from "./api.js";
-import { S, setMode, MODES, ACTION_META, DEFAULT_AUTO_APPROVE } from "./state.js";
+import { S, setMode, MODES, ACTION_META, DEFAULT_AUTO_APPROVE, findProvider } from "./state.js";
 import { $, $$, askConfirm, el, esc, icon, toast, tok as fmtTok, hideOverlay, showOverlay } from "./ui.js";
 import { fillProviders, showThinking, setShowThinking, refreshCustomCommands, doCheck } from "./chat.js";
 import { brandChip, chipOf, providerReady } from "./picker.js";
@@ -45,6 +45,9 @@ let onSaved = null;
 let extraRoots = []; // 额外可访问的目录（先存内存，改动后自动写盘）
 let dirPickTarget = "ws"; // 目录选择器这次给谁挑：「ws」工作区 / 「extra」额外目录
 let autoSaveTimer = null;
+let saveInFlight = null;
+let editRevision = 0;
+let active = ""; // 设置草稿的默认通道，保存成功后才更新对话页。
 
 // 底部那行提示：既能报"会自动保存"，也能报保存结果/失败
 const dirtyTip = (text, cls = "") => {
@@ -57,6 +60,7 @@ const dirtyTip = (text, cls = "") => {
 
 // 改动 = 自动排一次保存（领导要的：设置里不用再点「保存」）。停手 700ms 写一次盘。
 const markDirty = () => {
+  editRevision++;
   dirty = true;
   dirtyTip(t("set.autoSaving"));
   clearTimeout(autoSaveTimer);
@@ -115,6 +119,8 @@ async function loadAll() {
   dirtyTip(t("set.autoSaved")); // 常驻一句：告诉用户不用点「保存」
   try {
     const st = await api.settings();
+    fillProviders(st);
+    active = st.active;
     S.workspace = st.workspace || "";
     S.voice = st.voice || { length: "default", style: "default", lang: "default" };
     $("#wsInput").value = S.workspace;
@@ -319,7 +325,7 @@ function renderProviders() {
     // 有的网关按模型分协议：协议和模型名对不上时，卡片上直接给个一键改（多半就是「连不上」的原因）
     const want = preset?.protocolPerModel ? protocolForModel(p.model) : null;
     const badProto = want && want.protocol && want.protocol !== p.protocol;
-    const isOn = p.id === S.active || p.name === S.active; // 在用判定按 id（评审 #1）；老引用按名也认
+    const isOn = p === findProvider(provs, active);
     const node = el(`<div class="prov ${ready ? "ready" : ""} ${isOn ? "on" : ""}">
       <div class="prov-head">
         ${brandChip(p)}
@@ -378,11 +384,11 @@ function renderProviders() {
 
     node.querySelector('[data-act="default"]').onclick = (e) => {
       e.stopPropagation();
-      S.active = p.id || p.name; // 引用跟 id 走（评审 #1）
-      api.saveSettings({ active: S.active }).then((st) => fillProviders(st)).catch(() => {});
+      active = p.id || p.name;
       renderProviders();
       renderCurrent();
-      toast("默认通道已设为 " + p.name, "ok");
+      markDirty();
+      save({ auto: false });
     };
     node.querySelector('[data-act="del"]').onclick = (e) => {
       e.stopPropagation();
@@ -508,7 +514,7 @@ function renderProviders() {
 }
 
 function renderCurrent() {
-  const p = provs.find((x) => x.id === S.active || x.name === S.active) || provs[0];
+  const p = findProvider(provs, active) || provs[0];
   $("#curProv").innerHTML = p ? `${brandChip(p)} <b>${esc(p.name)}</b> · ${esc(p.model || "未填模型")}` : "还没有通道";
 }
 
@@ -769,15 +775,18 @@ async function wizSave() {
   let n = 2;
   while (provs.some((p) => p.name === name)) name = `${wizProv.name} ${n++}`;
   wizProv.name = name;
+  wizProv.id ||= "pv_" + crypto.randomUUID();
   provs.push({ ...wizProv });
   expanded = provs.length - 1;
   // 刚配好的这条如果可用，就直接切到它——不然用户还得自己再点一次「设为默认」
   const usable = isReady(wizProv);
-  if (usable) S.active = name;
+  if (usable) active = wizProv.id;
   renderProviders();
   markDirty();
   hideOverlay($("#wizRoot"));
-  toast(usable ? `已添加「${name}」并切到它（设置会自动保存）` : `已添加「${name}」（设置会自动保存）`, "ok");
+  const saved = await save({ auto: true });
+  if (saved) toast(usable ? `已添加「${name}」并切到它` : `已添加「${name}」`, "ok");
+  else toast("通道尚未保存，请检查设置底部的错误提示", "err");
 }
 
 /* ================= 人格与表达风格 ================= */
@@ -852,7 +861,16 @@ function schedulePersonaSave() {
 /* ================= 保存（手动点按钮 / 改动后自动） ================= */
 // auto=true 时：不出成功 toast、不弹 confirm，失败只写在底部提示行里——打字打到一半不能弹窗打断
 async function save(opts = {}) {
+  if (saveInFlight) { await saveInFlight; return save(opts); }
+  let release;
+  saveInFlight = new Promise((resolve) => { release = resolve; });
+  try { return await saveNow(opts); }
+  finally { saveInFlight = null; release(); }
+}
+
+async function saveNow(opts = {}) {
   const auto = !!opts.auto;
+  const revision = editRevision;
   clearTimeout(autoSaveTimer);
   const cards = $$("#provList .prov");
   cards.forEach((n, ix) => readRow(n, provs[ix]));
@@ -880,7 +898,7 @@ async function save(opts = {}) {
 
   const body = {
     providers: provs,
-    active: S.active || provs[0]?.id || provs[0]?.name,
+    active: (findProvider(provs, active) || provs[0]).id || (findProvider(provs, active) || provs[0]).name,
     searchKeys: { tavily: $("#kTavily").value.trim(), brave: $("#kBrave").value.trim() },
     proxy: $("#kProxy").value.trim(),
     extraRoots,
@@ -892,25 +910,38 @@ async function save(opts = {}) {
     voice: S.voice, // 人格风格三档（默认/简短/详细 等）
   };
   if (wsOk) body.workspace = ws;
+  const sentProviders = provs.map((p) => ({ ...p }));
 
   const btn = $("#saveSet");
   btn.disabled = true;
   try {
     const st = await api.saveSettings(body);
-    fillProviders(st);
-    S.workspace = st.workspace || "";
-    S.autoApprove = normalizeAA(st.autoApprove);
-    S.assist = st.assist || "";
-    renderAutoApprove();
-    broadcastAA();
-    if (wsOk) {
-      $("#wsInput").value = S.workspace;
-      wsHint();
+    // Keep newly assigned IDs in the editable draft as well as global state.
+    for (const sent of sentProviders) {
+      const saved = findProvider(st.providers, sent.id || sent.name);
+      const draft = findProvider(provs, sent.id || sent.name);
+      if (saved && draft) {
+        draft.id = saved.id;
+        if (draft.secret === sent.secret) draft.secret = saved.secret;
+      }
     }
-    extraRoots = Array.isArray(st.extraRoots) ? [...st.extraRoots] : extraRoots;
-    renderExtraRoots();
-    $("#kProxy").value = st.proxy || "";
-    dirty = false;
+    S.workspace = st.workspace || "";
+    if (revision === editRevision) {
+      fillProviders(st);
+      active = st.active;
+      S.autoApprove = normalizeAA(st.autoApprove);
+      S.assist = st.assist || "";
+      renderAutoApprove();
+      broadcastAA();
+      if (wsOk) {
+        $("#wsInput").value = S.workspace;
+        wsHint();
+      }
+      extraRoots = Array.isArray(st.extraRoots) ? [...st.extraRoots] : extraRoots;
+      renderExtraRoots();
+      $("#kProxy").value = st.proxy || "";
+    }
+    dirty = revision !== editRevision;
     dirtyTip(wsOk ? t("set.saved") : t("set.saved") + "（工作区路径不存在，先没写进去）", wsOk ? "ok" : "bad");
     if (!auto) toast("已保存到 U 盘", "ok");
     refreshCustomCommands(); // 工作区可能换了，命令/技能清单跟着刷新
@@ -918,12 +949,17 @@ async function save(opts = {}) {
     onSaved && onSaved(st);
     // 工作区/通道变了，欢迎页那句提示要跟着改
     window.dispatchEvent(new CustomEvent("ua:settings-saved", { detail: st }));
+    return st;
   } catch (e) {
     dirty = true;
     if (auto) dirtyTip(t("set.saveFailed", { msg: e.message }), "bad");
     else toast(e.message, "err");
   } finally {
     btn.disabled = false;
+    if (dirty && revision !== editRevision) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = setTimeout(() => save({ auto: true }), 700);
+    }
   }
 }
 
@@ -1118,7 +1154,7 @@ export function initSettings() {
     }
   });
   $("#reTest").onclick = async () => {
-    const p = provs.find((x) => x.name === S.active) || provs[0];
+    const p = findProvider(provs, active) || provs[0];
     if (!p) return toast("还没有通道", "err");
     const box = $("#curTest");
     box.className = "test-result";

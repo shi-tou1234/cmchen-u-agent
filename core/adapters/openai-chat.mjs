@@ -2,6 +2,7 @@
 // （2026-10-15 从 core/providers.mjs 拆出；一个功能一个文件）
 import { effortOf, thinkDepthOf } from "./thinking.mjs";
 import { assertOk, endpoint, postStream, sseLines } from "./http.mjs";
+import { usageTracker } from "./usage.mjs";
 function dataUrl(img) {
   return `data:${img.mediaType};base64,${img.data}`;
 }
@@ -78,6 +79,7 @@ async function* streamOpenaiChat(provider, messages, tools, signal) {
   }
   await assertOk(res, provider);
   const acc = new Map(); // index → {id, name, args}
+  const trackUsage = usageTracker("openai-chat");
   let stop = "stop";
   for await (const data of sseLines(res)) {
     if (data === "[DONE]") break;
@@ -88,7 +90,7 @@ async function* streamOpenaiChat(provider, messages, tools, signal) {
       continue;
     }
     // 缓存命中 tokens：OpenAI 系在 prompt_tokens_details.cached_tokens；DeepSeek 在 prompt_cache_hit_tokens
-    if (j.usage) yield { type: "usage", input: j.usage.prompt_tokens || 0, output: j.usage.completion_tokens || 0, cached: j.usage.prompt_tokens_details?.cached_tokens || j.usage.prompt_cache_hit_tokens || 0 };
+    if (j.usage) yield trackUsage(j.usage);
     const ch = j.choices?.[0];
     const d = ch?.delta;
     // 思考过程：不同网关字段名不一样，能认的全认（DeepSeek/GLM/Kimi 用 reasoning_content，

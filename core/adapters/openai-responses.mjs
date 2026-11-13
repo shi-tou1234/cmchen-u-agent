@@ -3,6 +3,7 @@
 import { effortOf, thinkDepthOf } from "./thinking.mjs";
 import { assertOk, endpoint, postStream, sseLines } from "./http.mjs";
 import { dataUrl } from "./openai-chat.mjs";
+import { usageTracker } from "./usage.mjs";
 function bodyOpenaiResponses(provider, messages, tools) {
   const input = [];
   for (const m of messages) {
@@ -59,6 +60,7 @@ async function* streamOpenaiResponses(provider, messages, tools, signal) {
   }
   await assertOk(res, provider);
   const calls = new Map(); // call_id → {name, args}
+  const trackUsage = usageTracker("openai-responses");
   let stop = "stop";
   for await (const data of sseLines(res)) {
     let j;
@@ -72,16 +74,22 @@ async function* streamOpenaiResponses(provider, messages, tools, signal) {
     else if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
       yield { type: "reasoning", delta: j.delta || "" }; // 思考摘要：流给界面看，不必回传
     } else if (type === "response.output_item.added" && j.item?.type === "function_call") {
-      calls.set(j.item.call_id, { name: j.item.name, args: j.item.arguments || "" });
+      calls.set(j.item.call_id, { name: j.item.name, args: j.item.arguments || "", itemId: j.item.id });
       yield { type: "tool_start", id: j.item.call_id, name: j.item.name };
+    } else if (type === "response.function_call_arguments.delta") {
+      const hit = [...calls.entries()].find(([id, call]) => id === j.call_id || call.itemId && call.itemId === j.item_id);
+      if (hit) {
+        hit[1].args += j.delta || "";
+        yield { type: "tool_delta", id: hit[0], delta: j.delta || "" };
+      }
     } else if (type === "response.output_item.done" && j.item?.type === "function_call") {
       const a = calls.get(j.item.call_id) || { name: j.item.name, args: "" };
       a.args = j.item.arguments || a.args;
       calls.set(j.item.call_id, a);
-      yield { type: "tool_delta", id: j.item.call_id, delta: "" };
+      yield { type: "tool_delta", id: j.item.call_id, delta: a.args };
     } else if (type === "response.completed" || type === "response.incomplete") {
       if (j.response?.usage) {
-        yield { type: "usage", input: j.response.usage.input_tokens || 0, output: j.response.usage.output_tokens || 0, cached: j.response.usage.input_tokens_details?.cached_tokens || 0 };
+        yield trackUsage(j.response.usage);
       }
       stop = j.response?.status === "incomplete" ? "length" : "stop";
       break;

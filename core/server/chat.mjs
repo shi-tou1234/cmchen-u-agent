@@ -24,6 +24,7 @@ async function handleChat(req, res, body) {
   if (running.has(sessionId)) return sendJson(res, 409, { error: "这个会话上一轮还在跑——等它结束或先停止，再发下一条" });
   const mode = MODES.includes(body.mode) ? body.mode : "confirm";
   const picked = findProvider(st, body.provider || st.active) || st.providers[0];
+  if (body.provider && !findProvider(st, body.provider)) return sendJson(res, 400, { error: "所选模型通道已不存在，请重新选择" });
   if (!picked) return sendJson(res, 400, { error: "没有可用的模型通道，请先在设置里配置" });
   // 网关（如 OpenCode Go）按会话做路由与缓存：把这次会话的 id 当会话标识带上；
   // 顺手自报家门（u-agent/x.y.z），别让网关只看到默认的 HTTP 库名
@@ -133,7 +134,7 @@ async function handleChat(req, res, body) {
   logEmit({ type: "user", text, images });
   if (turnReminderText) logEmit({ type: "turn_context", text: turnReminderText }); // 与上面那条 user 成对（缓存前缀要逐字稳定）
 
-  emit({ type: "session", sessionId, provider: provider.name, providerId: provider.id || "", runId, mode, budget, context });
+  emit({ type: "session", sessionId, provider: provider.name, providerId: provider.id || "", runId, startedAt: run.startedAt, mode, budget, context });
 
   // 上下文涨到阈值（默认 80%）就自动压缩一遍再问模型——别等模型报超限，也别让人手动盯着用量条
   try {
@@ -246,7 +247,10 @@ async function handleChat(req, res, body) {
     },
   };
 
-  let usageTotal = { input: 0, output: 0, cached: 0 };
+  let usageTotal = { input: 0, output: 0, cached: 0, cacheKnown: false, outputKnown: false };
+  let completeCache = true, completeOutput = true;
+  let requestCache = false, requestOutput = false;
+  let pendingDone = null;
   let replyText = ""; // 本轮最后一段助手正文，起标题时当素材
   let runMessages = messages;
   let fixRounds = 0;
@@ -317,21 +321,36 @@ async function handleChat(req, res, body) {
     }
     // 一轮对话可能跑多趟：模型跑完 → 自动检查 → 没过就把输出交给它接着修（最多 CHECKS_MAX_FIX 轮）
     for (;;) {
+      pendingDone = null;
       let changedThisPass = false;
       for await (const ev of agentRunWithOverflowRetry({ provider, messages: runMessages, registry, ctx, onOverflow })) {
+        if (ev.type === "done") { pendingDone = ev; continue; }
+        if (ev.type === "generation_start") {
+          requestCache = requestOutput = false;
+          usageTotal.cacheKnown = usageTotal.outputKnown = false;
+        }
         if (ev.type === "usage") {
-          // 输入口径归一（各家不一样，这里一次摆平）：
-          //   含命中报的（OpenAI 的 prompt_tokens、DeepSeek 的 prompt_tokens = 命中+未命中）→ cached ≤ input，照抄；
-          //   分开报的（Anthropic 原生 input_tokens 不含缓存；部分兼容网关也这样，领导见过「命中 157%」）
-          //   → 命中比 input 还大就是这种口径，加起来才是真正的输入总量，占比也就不会超过 100%
+          // 适配器已经按协议归一并将累计快照转成增量；这里只累加本轮各次请求。
           const inTok = ev.input || 0;
           const cachedTok = ev.cached || 0;
-          usageTotal.input += cachedTok > inTok ? inTok + cachedTok : inTok;
+          usageTotal.input += inTok;
           usageTotal.output += ev.output || 0;
           usageTotal.cached += cachedTok; // 缓存命中 tokens（各家字段不同，在 providers 里归一）
-          emit({ type: "usage", input: usageTotal.input, output: usageTotal.output, cached: usageTotal.cached });
+          requestCache ||= ev.cacheKnown === true;
+          requestOutput ||= ev.outputKnown === true;
+          usageTotal.cacheKnown = completeCache && requestCache;
+          usageTotal.outputKnown = completeOutput && requestOutput;
+          emit({ type: "usage", ...usageTotal });
           continue;
         }
+        if (ev.type === "generation_end") {
+          completeCache &&= requestCache;
+          completeOutput &&= requestOutput;
+          usageTotal.cacheKnown = completeCache;
+          usageTotal.outputKnown = completeOutput;
+          emit({ type: "usage", ...usageTotal });
+        }
+        if (ev.type === "error") usageTotal.outputKnown = false;
         if (ev.type === "assistant_message") replyText = ev.text || replyText;
         if (ev.type === "change") changedThisPass = true;
         if (LOG_TYPES.has(ev.type)) sessions.append(sessionId, ev);
@@ -395,6 +414,7 @@ async function handleChat(req, res, body) {
     sessions.append(sessionId, { type: "error", message: e.message });
     emit({ type: "error", message: e.message });
   } finally {
+    if (pendingDone) { sessions.append(sessionId, pendingDone); emit(pendingDone); }
     running.delete(sessionId);
     // 一轮跑完上下文又长了：把最新的预算推回去，前端那根用量条才是活的
     try {

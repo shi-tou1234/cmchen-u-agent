@@ -316,6 +316,7 @@ async function bootMain() {
   try {
     const st = await api.settings();
     chat.fillProviders(st);
+    if (st.workspaceNotice?.previous) toast("已根据当前运行环境切换工作区：" + st.workspace, "ok");
     S.workspace = st.workspace || "";
     if (st.autoApprove) S.autoApprove = st.autoApprove;
     S.assist = st.assist || "";
