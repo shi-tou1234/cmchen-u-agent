@@ -137,19 +137,14 @@ async function compactSession(sessionId, provider, { keepTokens = 0, instruction
 }
 
 // 上下文涨到阈值（默认 80%）就自动压缩一遍再问模型——别等模型报超限，也别让人盯着用量条手动点
-async function autoCompactIfNeeded(sessionId, provider, st, limits, signal) {
+async function autoCompactIfNeeded(sessionId, provider, st, { messageCount, budget, limits, signal }) {
   const threshold = Number(st.autoCompactAt);
-  if (!(threshold > 0)) return null; // 0 = 关
-  const events = sessions.read(sessionId);
-  const msgs = buildHistory(events);
-  if (msgs.length < 3) return null; // 太短肯定没必要压；够长了就交给下面的阈值判定
-  const b = budgetOf(msgs, limits);
-  if (b.tokens < b.limitTokens * threshold) return null;
+  if (!(threshold > 0) || messageCount < 3 || budget.tokens < budget.limitTokens * threshold) return null;
   const p = pickAssist(st, provider);
   if (!p) return null; // 没有可用模型（离线演示）就不硬压，留给手动
   try {
     const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits), signal });
-    return { summary: r.summary, before: r.before, after: budgetOf(buildHistory(sessions.read(sessionId)), limits) };
+    return { summary: r.summary, before: r.before, messages: buildHistory(sessions.read(sessionId)) };
   } catch {
     return null; // 自动压缩失败就当没发生，绝不能挡住这一轮
   }

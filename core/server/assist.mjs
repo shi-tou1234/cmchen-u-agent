@@ -31,10 +31,12 @@ async function askOnce(provider, prompt, timeoutMs = 30000, signal) {
 const GOAL_MAX_JUDGE = 2; // 一个用户轮次里最多自动催 2 次
 
 function lastGoal(sessionId) {
-  const evs = sessions.read(sessionId);
-  const dropped = rewindRanges(evs);
-  for (let i = evs.length - 1; i >= 0; i--) {
-    if (evs[i].type === "goal" && !isDropped(dropped, i)) return String(evs[i].text || "");
+  return lastGoalIn(sessions.read(sessionId));
+}
+
+function lastGoalIn(events, dropped = rewindRanges(events)) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].type === "goal" && !isDropped(dropped, i)) return String(events[i].text || "");
   }
   return "";
 }
@@ -121,4 +123,4 @@ async function autoTitle(sessionId, userText, reply, provider, st) {
 }
 
 
-export { GOAL_MAX_JUDGE, TITLE_PROMPT, askOnce, autoTitle, cancelAutoTitles, cleanTitle, isReadyProvider, judgeGoal, lastGoal, pickAssist, titleTried };
+export { GOAL_MAX_JUDGE, TITLE_PROMPT, askOnce, autoTitle, cancelAutoTitles, cleanTitle, isReadyProvider, judgeGoal, lastGoal, lastGoalIn, pickAssist, titleTried };

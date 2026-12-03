@@ -14,6 +14,7 @@ function withReminder(history, reminder) {
   if (!reminder) return history;
   for (let i = history.length - 1; i >= 0; i--) {
     if (history[i].role === "user") {
+      if (history[i].reminder === reminder) return history;
       const copy = history.slice();
       copy[i] = { ...history[i], reminder };
       return copy;
@@ -63,14 +64,19 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
     while (steps < maxSteps) {
       ctx.signal?.throwIfAborted();
       steps++;
+      // 系统提示与本轮提醒各算一次，让同一轮的请求前缀保持一致。
+      if (sysText === null) sysText = ctx.systemText || systemPrompt({ ...ctx, provider });
+      if (reminder === null) reminder = ctx.turnReminderText ?? turnReminder(ctx);
+      let requestMessages = withReminder(history, reminder);
       // 轮中压缩（对标 ZCode：每次模型请求前做一次上下文/token 判断）：
       // 单轮不再限步数后，长任务会在中途逼近上下文窗口——到阈值就先压一遍再问模型，别等它报超限。
       // 实现由服务端给（要会话与轻量通道），返回重建后的消息就换用，返回 null 就当没发生。
       if (steps > 1 && typeof ctx.midTurnCompact === "function") {
         try {
-          const re = await ctx.midTurnCompact(steps);
+          const re = await ctx.midTurnCompact(steps, requestMessages);
           if (re?.messages?.length) {
             history = re.messages;
+            requestMessages = withReminder(history, reminder);
             yield { type: "compact", auto: true, mid: true, before: re.before, after: re.after, summary: re.summary };
           }
         } catch {} // 压缩失败绝不能挡住这一轮
@@ -84,13 +90,7 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
       let lastTokenAt = 0;
       const requestAt = Date.now();
       yield { type: "generation_start", at: requestAt };
-      // 缓存命门的两个约定（改前先读 core/agent/prompt.mjs 顶部的说明）：
-      //   ① 系统提示词每步都重算，但只放"基本不变"的东西 —— 跨轮逐字节一致；
-      //   ② 会变的那段（计划/模式/记忆/时间）由 turnReminder 贴在最新一条用户消息后面，
-      //      一个用户轮次只算一次（冻结），且不改 history 本体（也就不会写进会话日志）。
-      if (sysText === null) sysText = ctx.systemText || systemPrompt({ ...ctx, provider });
-      if (reminder === null) reminder = ctx.turnReminderText ?? turnReminder(ctx); // 服务端给的那份与日志逐字一致；没有就自己算（测试/子代理路径）
-      const stream = streamChat(provider, [{ role: "system", text: sysText }, ...withReminder(history, reminder)], toolList, ctx.signal);
+      const stream = streamChat(provider, [{ role: "system", text: sysText }, ...requestMessages], toolList, ctx.signal);
       while (true) {
         const { value: ev, done } = await stream.next();
         if (done) break;

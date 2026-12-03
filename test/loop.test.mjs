@@ -187,8 +187,9 @@ test("轮中压缩：每次模型请求前问一次 ctx.midTurnCompact，返回�
   const script = Array.from({ length: 4 }, (_, i) => ({ tool: "fs_write", args: { path: `m${i}.txt`, content: String(i) } })).concat([{ say: "完成" }]);
   const asked = [];
   const ctx = makeCtx({ workspace: ws, registry: r, mode: "full" });
-  ctx.midTurnCompact = async (step) => {
-    asked.push(step);
+  ctx.turnReminderText = "本轮补充信息";
+  ctx.midTurnCompact = async (step, messages) => {
+    asked.push({ step, roles: messages.map((m) => m.role), reminder: messages[0].reminder });
     if (step !== 3) return null;
     // 相当于压完重建（真实实现从会话日志重建）：这里手工造一份「保留已推进步数」的等价历史。
     // 注意带上那条 user 剧本消息——真实重建的历史里它也在（Mock 靠它继续播剧本）
@@ -202,7 +203,11 @@ test("轮中压缩：每次模型请求前问一次 ctx.midTurnCompact，返回�
   const evs = await collect(
     runAgent({ provider: { protocol: "mock" }, messages: [{ role: "user", text: "MOCKSCRIPT:" + JSON.stringify(script) }], registry: r, ctx })
   );
-  assert.deepEqual(asked, [2, 3, 4, 5], "第 2 步起每次请求前都问一次");
+  assert.deepEqual(asked, [2, 3, 4, 5].map((step) => ({
+    step,
+    roles: ["user", ...Array.from({ length: step - 1 }, () => ["assistant", "tool"]).flat()],
+    reminder: ctx.turnReminderText,
+  })), "第 2 步起用下一次模型请求的上下文判定压缩，包含本轮提醒和最新工具消息");
   const comp = evs.filter((e) => e.type === "compact" && e.mid);
   assert.equal(comp.length, 1, "换用新消息时要播一条 compact 事件");
   assert.equal(comp[0].before, 9000);

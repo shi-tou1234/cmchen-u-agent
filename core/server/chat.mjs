@@ -16,7 +16,7 @@ import { agentsMdOf, readMemory, readPersona, sessionLoopGuard, spillResult } fr
 import { LOG_TYPES } from "../session-index.mjs";
 import { sendJson, sse, sseHead } from "./reply.mjs";
 import { pruneCheckpointsSoon, snapPathsOf } from "./checkpoints.mjs";
-import { GOAL_MAX_JUDGE, autoTitle, judgeGoal, lastGoal, pickAssist } from "./assist.mjs";
+import { GOAL_MAX_JUDGE, autoTitle, judgeGoal, lastGoalIn, pickAssist } from "./assist.mjs";
 import { agentRunWithOverflowRetry, autoCompactIfNeeded, compactSession, keepTokensOf, keepUserBudgetOf, patchCurrentUser } from "./compact.mjs";
 import { systemPrompt, turnReminder } from "../agent/prompt.mjs";
 async function handleChat(req, res, body) {
@@ -74,9 +74,9 @@ async function handleChat(req, res, body) {
   // 外层兜底 catch 保证任何路径都把锁摘掉。
   try {
   // 多轮上下文：从会话日志重建历史（含 compact 摘要替换与回退裁剪），再拼上本条消息
-  let pastEvents = sessions.read(sessionId);
+  const pastEvents = sessions.read(sessionId);
   run.startLog = pastEvents.length; // 评审复核2#3：本轮从日志哪一条开始——/api/session 据此裁掉「正在跑的这一轮」
-  let history = buildHistory(pastEvents);
+  const history = buildHistory(pastEvents);
   const turnSeq = pastEvents.filter((e) => e.type === "user").length + 1; // 第几轮：写进快照清单，回滚时看得懂
   // 「现场信息」（当前时间 / 上一轮被手动停止的提醒）挪进每轮补充 turnContext 了：
   // 原来拼在用户消息开头，逐轮在这个位置对不上，整段 KV 缓存跟着失效（2026-10-15 缓存改造）
@@ -89,11 +89,11 @@ async function handleChat(req, res, body) {
     : "";
   const note = resumeNote + interruptedNote;
   let outgoingText = text;
-  let messages = null; // 等 lastPlan 就位后再拼（那段提醒里要带当前计划）
   const limits = limitsOf(provider); // 这个模型真实能吃多少：按窗口算，不再用写死的字数
   const context = contextInfoOf(provider);
   // 计划跨轮存活：把日志里最后一条没被回退掉的计划塞回状态（对标「任务跨压缩存活」）
   const dropped = rewindRanges(pastEvents);
+  const initialGoal = lastGoalIn(pastEvents, dropped);
   let lastPlan = null;
   for (let i = pastEvents.length - 1; i >= 0; i--) {
     if (pastEvents[i].type === "plan" && pastEvents[i].items?.length && !isDropped(dropped, i)) { lastPlan = pastEvents[i].items; break; }
@@ -103,7 +103,7 @@ async function handleChat(req, res, body) {
   const turnReminderText = turnReminder({
     mode,
     state: lastPlan ? { plan: lastPlan } : {},
-    goal: lastGoal(sessionId),
+    goal: initialGoal,
     memory: readMemory(),
     note,
     allowAnyPath: mode === "full", // 跟权限模式一起走（模式变了才变，正好和这段的位置一致）
@@ -129,8 +129,8 @@ async function handleChat(req, res, body) {
   const promptOverheadTokens = estTokens(systemText) + toolsTokensOf(registry.list());
   const limitsWithOverhead = { ...limits, overheadTokens: promptOverheadTokens };
 
-  messages = [...history, { role: "user", text: outgoingText, reminder: turnReminderText, ...(images.length ? { images } : {}) }];
-  let budget = budgetOf(messages, limitsWithOverhead);
+  let messages = [...history, { role: "user", text: outgoingText, reminder: turnReminderText, ...(images.length ? { images } : {}) }];
+  const budget = budgetOf(messages, limitsWithOverhead);
   sseHead(res); // 必须先于 logEmit：落日志与广播现在是一体的，别让首条数据裸写头
   logEmit({ type: "mode", mode });
   logEmit({ type: "user", text, images });
@@ -141,13 +141,10 @@ async function handleChat(req, res, body) {
 
   // 上下文涨到阈值（默认 80%）就自动压缩一遍再问模型——别等模型报超限，也别让人手动盯着用量条
   try {
-    const auto = await autoCompactIfNeeded(sessionId, provider, st, limitsWithOverhead, abort.signal);
+    const auto = await autoCompactIfNeeded(sessionId, provider, st, { messageCount: messages.length, budget, limits: limitsWithOverhead, signal: abort.signal });
     if (auto) {
-      emit({ type: "compact", auto: true, before: auto.before, after: auto.after, summary: auto.summary });
-      pastEvents = sessions.read(sessionId);
-      history = buildHistory(pastEvents);
-      messages = patchCurrentUser([...history], outgoingText, images); // 本轮消息贴在历史最后那条 user 上（摘要与留存的用户原文已在历史里）
-      budget = budgetOf(messages, limitsWithOverhead);
+      messages = patchCurrentUser(auto.messages, outgoingText, images);
+      emit({ type: "compact", auto: true, before: auto.before, after: budgetOf(messages, limitsWithOverhead), summary: auto.summary });
     }
   } catch {}
 
@@ -173,7 +170,8 @@ async function handleChat(req, res, body) {
     systemText, // 本轮系统提示（预算已按它算 overhead；主循环直接复用，逐字节一致）
     promptOverheadTokens, // 系统提示 + 工具 schema 的固定 token 开销（PERF-001）
     checks: st.checks, // test / lint 命令（run_checks 工具与轮末自动检查共用）
-    goal: lastGoal(sessionId), // 本次任务的完成标准（/goal 设的）
+    // 压缩在等模型时可以用 /goal 更新判定标准，本轮已经落盘的补充提示仍然冻结。
+    goal: run.events.findLast(({ ev }) => ev.type === "goal")?.ev.text ?? initialGoal,
     note, // 「上一轮被手动停止」的提醒（已并进 turnReminderText）
     turnReminderText, // 本轮冻结的那段（与日志里那条 turn_context 逐字一致）
     limits: limitsWithOverhead, // 当前模型的可用 token 预算（get_context_remaining 工具用它算余量）
@@ -194,13 +192,12 @@ async function handleChat(req, res, body) {
     midTurnCompact: (() => {
       let used = 0;
       let lastAt = -Infinity; // 首次不受「间隔 3 步」限制（-Infinity 让 step-lastAt 恒 ≥3），之后才按间隔熔断
-      return async (step) => {
+      return async (step, requestMessages) => {
         const threshold = Number(st.autoCompactAt);
         if (!(threshold > 0) || used >= 3 || step - lastAt < 3) return null;
         try {
-          const msgs = buildHistory(sessions.read(sessionId));
-          if (msgs.length < 3) return null;
-          const b = budgetOf(msgs, limitsWithOverhead);
+          if (requestMessages.length < 3) return null;
+          const b = budgetOf(requestMessages, limitsWithOverhead);
           if (b.tokens < b.limitTokens * threshold) return null;
           const p = pickAssist(st, provider);
           if (!p) return null; // 没有可用模型（离线演示）就不硬压

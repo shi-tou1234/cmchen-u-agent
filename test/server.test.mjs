@@ -1989,6 +1989,42 @@ test("v9.3 新增：完成标准——存得住、进系统提示、没达成会
   await postSettings({ providers: EXAMPLE_PROVIDERS, active: "Mock", workspace: wsDir, assist: "" });
 });
 
+test("首步压缩期间更新完成标准，判定用新标准且已落盘的提醒保留", async (t) => {
+  const sid = "s-goal-compact-" + Math.random().toString(36).slice(2, 7);
+  const setGoal = (text) => jjson("/api/goal", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId: sid, text }),
+  });
+  const up = await mockUpstream((req, res) => {
+    const prompt = up.requests.at(-1).body.messages.at(-1)?.content || "";
+    const reply = (text) => sse(res, [{ choices: [{ delta: { content: text }, finish_reason: "stop" }] }]);
+    if (typeof prompt === "string" && prompt.includes("交接摘要")) {
+      setGoal("during-compact-goal").then(
+        () => reply("压缩后的摘要"),
+        () => res.writeHead(500).end(),
+      );
+    } else if (typeof prompt === "string" && prompt.startsWith("判断下面这个任务")) {
+      reply("达成\n验证完成");
+    } else {
+      reply("完成");
+    }
+  });
+  t.after(() => up.close());
+  t.after(() => postSettings({ providers: EXAMPLE_PROVIDERS, active: "Mock", workspace: wsDir, assist: "", autoCompactAt: 0.8, keepTokens: 15000 }));
+  fs.writeFileSync(path.join(HOME, "data", "sessions", sid + ".jsonl"), [
+    { type: "goal", text: "initial-goal" },
+    { type: "user", text: "历史".repeat(2300) },
+    { type: "assistant_message", text: "已记录" },
+    { type: "done" },
+  ].map((event) => JSON.stringify(event) + "\n").join(""));
+  const provider = { name: "GoalCompact", protocol: "openai-chat", baseURL: up.url, model: "m", secret: "k", contextWindow: 12000 };
+  await postSettings({ providers: [...EXAMPLE_PROVIDERS, provider], active: provider.name, workspace: wsDir, autoCompactAt: 0.5, keepTokens: 1000 });
+  const { events } = await chat({ sessionId: sid, provider: provider.name, message: { text: "现在验证" } });
+  assert.ok(events.some((e) => e.type === "compact" && e.auto && !e.mid));
+  assert.match(events.find((e) => e.type === "turn_context").text, /initial-goal/);
+  assert.equal(events.find((e) => e.type === "goal_check")?.text, "during-compact-goal");
+  assert.equal(events.find((e) => e.type === "done")?.text, "完成");
+});
+
 /* ===== v0.9.3：后台任务 ===== */
 test("v9.3 新增：后台任务——起得来、推送状态、看得到输出、停得掉", { timeout: 10000 }, async (t) => {
   const feed = await openActivity(t);
