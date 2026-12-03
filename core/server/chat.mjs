@@ -13,6 +13,7 @@ import { DATA, UA_HOME, VERSION, checkpoints, confirmGate, registry, sessions } 
 import { contextInfoOf, findProvider, limitsOf, loadState, settingsReady } from "./state.mjs";
 import { approveHook, auditLine, briefArgs, finishedRuns, hookIsTrusted, hookPromptDenied, running, savedPrefixes, sessionCmdAllow } from "./perm.mjs";
 import { agentsMdOf, readMemory, readPersona, sessionLoopGuard, spillResult } from "./workspace.mjs";
+import { workspaceFiles } from "./workspace-files.mjs";
 import { LOG_TYPES } from "../session-index.mjs";
 import { sendJson, sseHead } from "./reply.mjs";
 import { RunFeed } from "./run-feed.mjs";
@@ -351,11 +352,15 @@ async function handleChat(req, res, body) {
         }
         if (ev.type === "error") usageTotal.outputKnown = false;
         if (ev.type === "assistant_message") replyText = ev.text || replyText;
-        if (ev.type === "change") changedThisPass = true;
+        if (ev.type === "change") {
+          changedThisPass = true;
+          workspaceFiles.invalidate(st.workspace);
+        }
         if (LOG_TYPES.has(ev.type)) sessions.append(sessionId, ev);
         // 子 agent 改的文件也算这一轮的改动，但它是包在 subagent_event 里的，得拆出来记
         else if (ev.type === "subagent_event" && ev.event?.type === "change") {
           sessions.append(sessionId, { ...ev.event, sub: ev.name });
+          workspaceFiles.invalidate(st.workspace);
           changedThisPass = true;
         }
         emit(ev);

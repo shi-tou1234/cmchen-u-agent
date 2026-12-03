@@ -1169,7 +1169,9 @@ test("v7 新增：本轮改动总览——change 事件带路径/增删行数，
   const run = (script) => chat({ sessionId: sid, message: { text: "MOCKSCRIPT:" + JSON.stringify(script) }, mode: "full" });
 
   // 新建：kind=create，没有可对比的旧内容
+  assert.deepEqual((await jjson("/api/files?q=chg.txt")).json.files, [], "先预热搜索快照");
   let r = await run([{ tool: "fs_write", args: { path: "chg.txt", content: "第一行\n第二行" } }]);
+  assert.ok((await jjson("/api/files?q=chg.txt")).json.files.some((f) => f.path === "chg.txt"), "Agent 创建文件后立即刷新搜索索引");
   let ch = r.events.filter((e) => e.type === "change");
   assert.equal(ch.length, 1, "一次写操作只记一条改动");
   assert.equal(ch[0].kind, "create");

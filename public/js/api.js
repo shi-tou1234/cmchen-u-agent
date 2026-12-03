@@ -37,7 +37,7 @@ export const api = {
   health: () => get("/api/health"),
   info: () => get("/api/info"),
   browse: (path) => get("/api/browse?path=" + encodeURIComponent(path || "")),
-  files: (q, limit) => get("/api/files?q=" + encodeURIComponent(q || "") + "&limit=" + (limit || 30)),
+  files: (q, limit, signal) => req("/api/files?q=" + encodeURIComponent(q || "") + "&limit=" + (limit || 30), { signal }),
   fileText: (path) => get("/api/file-text?path=" + encodeURIComponent(path)),
   unlock: (password) => post("/api/unlock", { password }),
   lockSet: (password) => post("/api/lock-set", { password }),

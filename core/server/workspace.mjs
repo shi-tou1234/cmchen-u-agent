@@ -1,4 +1,4 @@
-// 工作区侧：记忆 / 人格 / 超长输出落盘 / 标题表 / AGENTS.md / 文件索引 / 防死循环计数
+// 工作区侧：记忆 / 人格 / 超长输出落盘 / 标题表 / AGENTS.md / 防死循环计数
 // （2026-10-15 从 server.mjs 拆出；一个功能一个文件）
 import fs from "node:fs";
 import path from "node:path";
@@ -52,42 +52,6 @@ const loadTitles = () => readJson(TITLES, {});
 const saveTitles = (t) => writeJson(TITLES, t);
 
 let agentsCache = { key: "", text: "" };
-// 工作区文件索引（供 @ 提及）：广度受限地走一遍目录树，只返回相对路径。
-// 命中规则：不区分大小写的子串匹配；命中的路径前缀越靠后越靠前排序（贴近用户在打的字）。
-const IDX_SKIP = /^(node_modules|\.git|\.svn|\.hg|dist|build|out|target|coverage|__pycache__|\.venv|venv|\.next|\.nuxt|\.cache|\.idea|\.vscode|vendor|Pods)$/i;
-function listWorkspaceFiles(root, q, limit) {
-  const out = [];
-  let scanned = 0;
-  const MAX_SCAN = 20000;
-  const MAX_DEPTH = 12;
-  const walk = (dir, rel, depth) => {
-    if (scanned > MAX_SCAN || depth > MAX_DEPTH) return;
-    let es = [];
-    try {
-      es = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of es) {
-      if (scanned++ > MAX_SCAN) return;
-      if (IDX_SKIP.test(e.name)) continue;
-      const r = rel ? rel + "/" + e.name : e.name;
-      if (e.isDirectory()) walk(path.join(dir, e.name), r, depth + 1);
-      else if (e.isFile()) out.push(r);
-    }
-  };
-  walk(root, "", 0);
-  const hit = q ? out.filter((f) => f.toLowerCase().includes(q)) : out;
-  // 越短、越靠前（路径尾段命中）越优先，避免一堆深层同名文件挤掉用户想要的那个
-  const score = (f) => {
-    const l = f.toLowerCase();
-    const base = l.slice(l.lastIndexOf("/") + 1);
-    return (base.includes(q) ? 0 : 1) * 1000 + f.length;
-  };
-  hit.sort((a, b) => score(a) - score(b));
-  return hit.slice(0, limit).map((p) => ({ path: p, name: p.slice(p.lastIndexOf("/") + 1) }));
-}
-
 // AGENTS.md 层级发现（对标 Codex）：向上找项目根（.git 所在层），根到工作区逐级收集；
 // 同一层写了 AGENTS.override.md 就用它；总预算 8192 字符，超了优先保「更贴近工作区」的那份。
 // 没找到项目根的普通目录（U 盘常见）回退成「工作区 + 上一层」。
@@ -156,4 +120,4 @@ function agentsMdOf(workspace) {
 }
 
 
-export { IDX_SKIP, MEMORY, PERSONA, SPILL_DIR, SPILL_HEAD, SPILL_LIMIT, SPILL_TAIL, TITLES, agentsCache, agentsChain, agentsMdOf, listWorkspaceFiles, loadTitles, readMemory, readPersona, saveTitles, sessionLoopGuard, spillResult };
+export { MEMORY, PERSONA, SPILL_DIR, SPILL_HEAD, SPILL_LIMIT, SPILL_TAIL, TITLES, agentsCache, agentsChain, agentsMdOf, loadTitles, readMemory, readPersona, saveTitles, sessionLoopGuard, spillResult };

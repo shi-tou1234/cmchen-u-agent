@@ -17,7 +17,8 @@ import { DATA, LOCK, MASK, UA_HOME, VERSION, applyMcp, checkpoints, confirmGate,
 import { contextInfoOf, findProvider, invalidateState, limitsOf, loadState, saveState, settingsReady } from "./state.mjs";
 import { FREE_PATHS, TOKEN_TTL_MS, cooldownLeft, lockFail, lockHash, lockVerify, maskState, noteFail, sessionTokens, unlocked } from "./auth.mjs";
 import { dropPermPrefix, finishedRuns, running, savePermPrefix, savedPrefixes, sessionCmdAllow } from "./perm.mjs";
-import { MEMORY, PERSONA, listWorkspaceFiles, loadTitles, readMemory, readPersona, saveTitles } from "./workspace.mjs";
+import { MEMORY, PERSONA, loadTitles, readMemory, readPersona, saveTitles } from "./workspace.mjs";
+import { workspaceFiles } from "./workspace-files.mjs";
 import { SEC_HEADERS, readBody, sendJson, sseHead } from "./reply.mjs";
 import { askOnce, cancelAutoTitles, lastGoal, pickAssist } from "./assist.mjs";
 import { compactSession, keepTokensOf, keepUserBudgetOf } from "./compact.mjs";
@@ -463,10 +464,12 @@ export async function handleRequest(req, res, lifecycle) {
       const q = String(u.searchParams.get("q") || "").trim().toLowerCase();
       const limit = Math.min(80, Math.max(1, Number(u.searchParams.get("limit")) || 30));
       try {
-        return sendJson(res, 200, { files: listWorkspaceFiles(st.workspace, q, limit), root: st.workspace });
+        const files = await workspaceFiles.list(st.workspace, q, limit);
+        if (!res.destroyed) return sendJson(res, 200, { files, root: st.workspace });
       } catch (e) {
-        return sendJson(res, 400, { error: `读不了工作区：${e.message}` });
+        if (!res.destroyed) return sendJson(res, 400, { error: `读不了工作区：${e.message}` });
       }
+      return;
     }
 
     // 读一个文本文件的内容：给「@ 提及文件」用——选中的文件当场带上内容，省一轮工具调用
@@ -709,6 +712,7 @@ export async function handleRequest(req, res, lifecycle) {
         const cpids = events.slice(at + 1).filter((e) => e.type === "change" && e.cp).map((e) => e.cp);
         if (cpids.length) {
           files = checkpoints.rollback(sid, cpids, { force: !!b.force, ws: st.workspace });
+          workspaceFiles.invalidate(st.workspace);
           if (!files.ok) {
             const msg = files.needForce ? `有 ${files.conflicts.length} 个文件在这之后又被改过` : files.error || "文件回滚没成功";
             return sendJson(res, files.needForce ? 409 : 400, { ...files, error: msg });
@@ -813,6 +817,7 @@ export async function handleRequest(req, res, lifecycle) {
       let out;
       try {
         out = checkpoints.rollback(sid, b.ids || [], { force: !!b.force, ws: st.workspace });
+        workspaceFiles.invalidate(st.workspace);
       } catch (e) {
         return sendJson(res, 400, { error: e.message });
       }

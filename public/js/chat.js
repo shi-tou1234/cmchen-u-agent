@@ -2467,26 +2467,18 @@ const allCmds = () =>
 let pal = [], palIdx = 0;
 let palKind = "cmd";   // "cmd" 斜杠命令 | "file" @ 提及文件
 let palAt = 0;         // @ 或 / 在输入框里的起始位置
-let palSeq = 0;        // 并发请求的序号，防止先发的后到覆盖
 let palMoved = false;  // 用户是否用 ↑↓ 选过：没选过又候选很多时，回车别自作主张（打个 "/" 就回车不会误触 /new）
 let fileTimer = null;
-// @ 文件搜索结果缓存（键：工作区 + 查询串）。带一个上限按 LRU 淘汰——原先只进不出，
-// 会话开久了这条 Map 会一直吃内存（审查 四.1）
-const FILE_CACHE_MAX = 100;
-const fileCache = new Map();
-function fileCacheGet(key) {
-  const v = fileCache.get(key);
-  if (v) { fileCache.delete(key); fileCache.set(key, v); } // 命中挪到队尾 = 最近用过
-  return v;
-}
-function fileCacheSet(key, items) {
-  fileCache.delete(key);
-  fileCache.set(key, items);
-  while (fileCache.size > FILE_CACHE_MAX) fileCache.delete(fileCache.keys().next().value); // Map 保插入序：删最旧的
+let fileSearch = null;
+function cancelFileSearch() {
+  clearTimeout(fileTimer);
+  fileTimer = null;
+  fileSearch?.controller.abort();
+  fileSearch = null;
 }
 
 function palOpen() { return !$("#palette").hidden; }
-function palClose() { $("#palette").hidden = true; clearTimeout(fileTimer); palKind = "cmd"; }
+function palClose() { $("#palette").hidden = true; cancelFileSearch(); palKind = "cmd"; }
 function palRender(hintOverride) {
   const box = $("#palette");
   if (!pal.length) { palClose(); return; }
@@ -2555,9 +2547,10 @@ function palUpdate() {
     palKind = "file";
     palAt = at.at;
     palIdx = 0;
-    return searchFiles(at.q);
+    return searchFiles(at);
   }
 
+  cancelFileSearch();
   if (!v.startsWith("/")) return palClose();
   palKind = "cmd";
   const sp = v.indexOf(" ");
@@ -2598,35 +2591,42 @@ function palUpdate() {
   palRender();
 }
 
-// 工作区文件搜索：先占位（这样等待期间按 Enter 不会把半截 @ 直接发出去），再拉真实结果
-// 缓存键带上工作区，换了工作区自然重新拉，不用额外清理
-function searchFiles(q) {
-  const key = (S.workspace || "") + "\u0000" + q;
-  const cached = fileCacheGet(key);
-  if (cached) { pal = cached; palRender(); return; }
+function fileSearchIsCurrent(request) {
+  if (!request || fileSearch !== request || palKind !== "file" || S.workspace !== request.workspace) return false;
+  const token = atToken();
+  return token?.at === request.at && token.q === request.q;
+}
+
+// 先占位，等待期间的 Enter 仍由文件选择器接管。
+function searchFiles({ at, q }) {
+  cancelFileSearch();
+  const controller = new AbortController();
+  const request = { at, q, workspace: S.workspace, controller };
+  fileSearch = request;
   pal = [{ cmd: "__loading", show: "正在搜索工作区…", desc: "", disabled: true }];
   palRender();
-  const seq = ++palSeq;
-  clearTimeout(fileTimer);
-  fileTimer = setTimeout(async () => {
+  const load = async () => {
+    fileTimer = null;
     try {
-      const r = await api.files(q, 30);
+      const r = await api.files(q, 30, controller.signal);
+      if (!fileSearchIsCurrent(request)) return;
       const items = r.files.map((f) => ({ cmd: f.path, show: f.path, desc: "", path: f.path }));
-      fileCacheSet(key, items);
-      if (seq !== palSeq || palKind !== "file") return;
       pal = items.length ? items : [{ cmd: "__none", show: `工作区里没有匹配「${q}」的文件`, desc: "", disabled: true }];
       palIdx = 0;
       palRender();
     } catch (e) {
-      if (seq !== palSeq) return;
+      if (!fileSearchIsCurrent(request)) return;
       pal = [{ cmd: "__err", show: e.message || "搜索失败", desc: "", disabled: true }];
       palRender();
     }
-  }, 130);
+  };
+  if (q) fileTimer = setTimeout(load, 100);
+  else void load();
 }
 
 export function palPickSelected() { if (palOpen() && pal.length) palPick(); }
 function palPick() {
+  if (palKind === "file" && !fileSearchIsCurrent(fileSearch)) { palClose(); return; }
   const it = pal[palIdx];
   if (!it || it.disabled) return;
   // 候选多于一条、又没按过 ↑↓：先别替他决定。打个「/」就回车不会误触 /new（原来会静默开新会话、像"啥也没发生"）
