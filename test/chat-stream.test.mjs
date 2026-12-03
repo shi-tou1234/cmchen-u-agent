@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { followChatStream } from "../public/js/chat-stream.js";
+import { ChatRunSlot } from "../public/js/chat-run.js";
 
 function frame(type, _seq, data = {}) {
   return "data: " + JSON.stringify({ type, _seq, ...data }) + "\n\n";
@@ -28,16 +29,27 @@ test("断流只从最后收齐的事件续接，保留原任务并忽略重复�
   assert.deepEqual(events.map(({ type, delta }) => delta || type), ["user", "前半句", "后半句", "stream_end"]);
 });
 
-test("切换会话时终止等待，旧任务不会在后台继续重连", async () => {
-  const controller = new AbortController();
+test("切换会话时取消旧订阅，迟到的收尾不影响新任务", async () => {
+  const slot = new ChatRunSlot();
+  const previous = slot.start({ sessionId: "s-old", id: "run-old" });
+  let next;
   const reason = new Error("切到另一会话");
   await assert.rejects(collect(followChatStream({
     response: new Response(frame("session", 1)),
     getRunId: () => "run-old",
     reopen: () => assert.fail("切换会话后不应该发请求"),
-    signal: controller.signal,
-    onRetry: () => setTimeout(() => controller.abort(reason), 10),
+    signal: previous.controller.signal,
+    onRetry: () => setTimeout(() => {
+      previous.controller.abort(reason);
+      slot.finish(previous);
+      next = slot.start({ sessionId: "s-next", awaiting: true });
+    }, 10),
   })), (error) => error === reason);
+  assert.equal(slot.finish(previous), false);
+  assert.equal(slot.current, next);
+  assert.equal(next.awaiting, true);
+  assert.equal(next.controller.signal.aborted, false);
+  assert.equal(slot.finish(next), true);
 });
 
 test("任务已不可续接时结束等待，旧协议没有游标时不重复补放", async () => {

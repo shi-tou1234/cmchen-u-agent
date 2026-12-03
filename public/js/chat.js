@@ -5,8 +5,9 @@ import { $, $$, askConfirm, el, esc, icon, md, toast, kb, tok, relTime } from ".
 import { renderModelBtn, renderModeBtn, renderDepthBtn, cycleMode, openModelPop, openModePop, openDepthPop, providerReady, pickDepthByValue, pickProviderByName, pickWorkspace, depthLevels } from "./picker.js";
 import { t, getLang } from "./i18n.js";
 import { ping, askPermission } from "./notify.js";
-import { createGenerationStats, recordGeneration, finishGeneration, generationMetrics } from "./metrics.js";
+import { recordGeneration, finishGeneration, generationMetrics } from "./metrics.js";
 import { followChatStream } from "./chat-stream.js";
+import { ChatRunSlot } from "./chat-run.js";
 import { pref, applyTheme } from "./theme.js";
 
 const taskLabel = (it) => (getLang() === "en" && it.tEn ? it.tEn : it.t);
@@ -26,14 +27,30 @@ const colEl = () => $("#msgCol");
 let nearBottom = true;
 let lastRenderedMode = null; // 用来判断模式芯片要不要重画
 const DETACHED = Symbol("detached chat stream");
-let awaitingSend = false;
-let stopPending = false;
-let resumingStream = false;
+const runs = new ChatRunSlot();
 
-function setResumingStream(on) {
-  if (resumingStream === on) return;
-  resumingStream = on;
+function setResumingStream(run, on) {
+  if (runs.current !== run || run.resuming === on) return;
+  run.resuming = on;
   setSendUI();
+}
+
+function startVisibleRun(options) {
+  const run = runs.start(options);
+  S.sending = true;
+  S.tokens = { input: 0, output: 0, cached: 0 };
+  setSendUI();
+  return run;
+}
+
+function finishVisibleRun(run) {
+  if (!runs.finish(run)) return false;
+  S.sending = false;
+  activeThinking = null;
+  liveStatsEl?.remove();
+  liveStatsEl = null;
+  setSendUI();
+  return true;
 }
 
 /* ---- 运行中排队的消息（回车排队 → 这一轮跑完自动发） ---- */
@@ -156,7 +173,7 @@ const scale = (chars) => (chars >= 1000 ? (chars / 1000).toFixed(1) + "k 字" : 
 /* ================= 发送 / SSE ================= */
 export async function sendMessage(text, opts = {}) {
   const queued = opts.queued;
-  if (awaitingSend) return;
+  if (runs.current?.awaiting) return;
   if (!queued && attachmentsBusy()) {
     // 附件还在读盘（评审 #2）：这时候发出去，快照里没有那张还没读完的图——明说并拦下
     toast("还有附件在读，等一下再发", "err");
@@ -208,28 +225,19 @@ export async function sendMessage(text, opts = {}) {
   let accepted = false;
   let ended = false;
   let recoveredHistory = false;
-  let runId = "";
-  awaitingSend = true;
-  stopPending = false;
-  S.runId = null;
-  S.sending = true;
-  setSendUI();
+  const run = startVisibleRun({ sessionId, awaiting: true });
+  const { controller: ctrl, stats } = run;
   let streamNode = null;
   let full = "";
   const tools = new Map();
   const subs = new Map();
   const think = { node: null, text: "", started: 0 }; // 整轮复用同一个：思考块只该有一个
-  const ctrl = new AbortController();
-  window.__abort = ctrl;
   // 生成统计（首字延迟 / 速度 / 缓存命中），done 时算总账
   // genMs 只累计「模型真在吐字」的段落：assistant_message 定稿即封段——
   // 多步轮次里的工具等待不能算进速度，否则 tok/s 会被工具耗时稀释得离谱
-  const stats = createGenerationStats();
-  S.tokens = { input: 0, output: 0, cached: 0 };
-  runStats = stats; // 顶栏「运行中」芯片实时显示首字与速度
   const c = {
     send: true, // 首次发送已在本地渲染用户气泡，SSE 里的 user 事件无需再加一遍。
-    tools, subs, think, stats,
+    run, tools, subs, think, stats,
     getStream: () => streamNode,
     setStream: (node) => (streamNode = node),
     getFull: () => full,
@@ -241,24 +249,29 @@ export async function sendMessage(text, opts = {}) {
       { sessionId, message: { text: body, images }, mode: S.mode, provider: S.active },
       ctrl.signal
     );
+    if (ctrl.signal.aborted) {
+      res.body?.cancel().catch(() => {});
+      ctrl.signal.throwIfAborted();
+    }
     if (!res.ok || !res.body) {
       const j = await res.json().catch(() => ({}));
       // 解锁过期（服务重启/令牌失效）：聊天口也走统一锁屏，而不是只弹一条错误就没了
       if (res.status === 401 && j.locked && net.onLocked) net.onLocked();
       throw new Error(j.error || `服务返回 ${res.status}`);
     }
-    runId = res.headers.get("x-ua-run-id") || "";
+    run.id = res.headers.get("x-ua-run-id") || "";
     for await (const ev of followChatStream({
       response: res,
-      getRunId: () => runId,
+      getRunId: () => run.id,
       reopen: (since, expectedRunId) => api.chatEvents(sessionId, ctrl.signal, since, expectedRunId),
       signal: ctrl.signal,
-      onRetry: () => setResumingStream(true),
+      onRetry: () => setResumingStream(run, true),
     })) {
-      setResumingStream(false);
+      ctrl.signal.throwIfAborted();
+      setResumingStream(run, false);
       if (ev.type === "user" && !accepted) {
         accepted = true;
-        awaitingSend = false;
+        run.awaiting = false;
         if (!queued) {
           clearAttachments();
           if (txtEl().value === composerText) clearComposer();
@@ -275,7 +288,6 @@ export async function sendMessage(text, opts = {}) {
         if (ev.type === "error") throw new Error(ev.message);
         continue;
       }
-      if (ev.type === "session" && ev.runId) runId = ev.runId;
       if (ev.type === "stream_end") ended = true;
       if (ev.type === "done" && ev.aborted) wasAborted = true;
       handleEvent(ev, c);
@@ -302,19 +314,8 @@ export async function sendMessage(text, opts = {}) {
     // 之后不会再收到任何 SSE 事件（done/error 走不到），只有 finally 能兜住——
     // 漏了它，思考块会一直显示「正在思考…」（审查 一.2）
     stopThink(c);
-    window.__abort = null;
-    awaitingSend = false;
-    stopPending = false;
-    resumingStream = false;
-    S.sending = false;
-    runStats = null;
-    if (liveStatsEl) {
-      // done 没走到（网络层直接挂了）：清掉实时行，别留一个永远转的「生成中」
-      liveStatsEl.remove();
-      liveStatsEl = null;
-    }
-    setSendUI();
-    if (!accepted || ctrl.signal.reason === DETACHED) return;
+    const wasVisible = finishVisibleRun(run);
+    if (!wasVisible || !accepted || ctrl.signal.reason === DETACHED) return;
     if (recoveredHistory) { drainQueueSoon(); return; }
     // 任务结果卡（评审）：干过活的轮次给一张小结，别让人翻工具日志
     try {
@@ -356,9 +357,9 @@ function handleEvent(ev, c) {
   switch (ev.type) {
     case "session":
       S.sessionId = ev.sessionId;
-      S.runId = ev.runId || S.runId; // 评审 #5：停止按钮凭这个 runId 精确叫停
-      if (stopPending && S.runId) {
-        stopPending = false;
+      c.run.id = ev.runId || c.run.id;
+      if (c.run.stopPending && c.run.id) {
+        c.run.stopPending = false;
         abortRun();
       }
       renderGoalChip();
@@ -378,7 +379,7 @@ function handleEvent(ev, c) {
       if (c.stats) finishGeneration(c.stats, ev);
       break;
     case "stream_end":
-      S.runId = null;
+      c.run.id = "";
       if (c.stats?.segStart) finishGeneration(c.stats);
       addRoundStats(c.stats);
       break;
@@ -1781,7 +1782,6 @@ export function renderAutoApproveBar() {
 
 let runTimer = null;
 let runStart = 0;
-let runStats = null; // 当前这一轮的生成统计（sendMessage 建立）：给「运行中」芯片实时显示首字与速度
 // 顶栏「运行中 N 秒」+ 停止：长任务时不用翻到底部输入框才知道它还在跑
 function renderRunChip() {
   const chip = $("#runChip");
@@ -1794,12 +1794,13 @@ function renderRunChip() {
     runTimer = null;
     return;
   }
-  ensureLiveStats(runStats);
+  ensureLiveStats(runs.current?.stats);
   paintChatClock();
   if (!runTimer) runTimer = setInterval(paintChatClock, 500);
 }
 
 function paintChatClock() {
+  const runStats = runs.current?.stats;
   const s = Math.round((Date.now() - runStart) / 1000);
   let text = "运行中 " + (s >= 60 ? Math.floor(s / 60) + " 分 " + (s % 60) + " 秒" : s + " 秒");
   if (runStats?.firstAt) {
@@ -1922,32 +1923,33 @@ function toggleJobsPanel() {
 }
 
 export function setSendUI() {
+  const run = runs.current;
   const btn = $("#send");
   renderRunChip();
   btn.classList.toggle("busy", S.sending);
   btn.innerHTML = S.sending ? icon("stop") : icon("send");
   btn.title = S.sending ? "停下当前这轮" : "发送（Enter）";
-  txtEl().readOnly = awaitingSend;
+  txtEl().readOnly = !!run?.awaiting;
   const hintMap = getLang() === "en" ? MODE_HINT_EN : MODE_HINT;
-  $("#compHint").textContent = stopPending ? "正在停止…" : awaitingSend ? "等待服务接收…" : resumingStream ? "连接中断，正在恢复输出…" : S.sending ? t("composer.queued") : hintMap[S.mode] || "";
+  $("#compHint").textContent = run?.stopPending ? "正在停止…" : run?.awaiting ? "等待服务接收…" : run?.resuming ? "连接中断，正在恢复输出…" : S.sending ? t("composer.queued") : hintMap[S.mode] || "";
   $("#modeBtn").dataset.mode = S.mode;
 }
 
 export async function abortRun() {
-  const ctrl = window.__abort;
-  if (!ctrl || stopPending) return;
-  stopPending = true;
+  const run = runs.current;
+  if (!run || run.stopPending) return;
+  run.stopPending = true;
   setSendUI();
-  if (!S.runId) return; // 等接到实际 runId 后再发停止请求
+  if (!run.id) return; // 等接到实际 runId 后再发停止请求
   try {
-    const r = await api.abort(S.sessionId, S.runId);
-    if (!r.ok && window.__abort === ctrl) {
-      stopPending = false;
+    const r = await api.abort(run.sessionId, run.id);
+    if (!r.ok && runs.current === run) {
+      run.stopPending = false;
       setSendUI();
     }
   } catch (e) {
-    if (window.__abort !== ctrl) return;
-    stopPending = false;
+    if (runs.current !== run) return;
+    run.stopPending = false;
     setSendUI();
     toast("停止请求失败：" + e.message, "err");
   }
@@ -1955,7 +1957,10 @@ export async function abortRun() {
 
 // 切走时只掐本地这条连接：服务端任务照跑，回来再 reattachIfNeeded 重接（评审 #5）
 export function detachRun() {
-  window.__abort?.abort(DETACHED);
+  const run = runs.current;
+  if (!run) return;
+  run.controller.abort(DETACHED);
+  finishVisibleRun(run);
 }
 
 // 刷新/切回后发现这一轮还在跑：接上事件流接着看（不重发、不重跑工具、待审批照常弹）
@@ -1972,7 +1977,6 @@ async function restoreSavedRun(sessionId, signal, isCurrent) {
     const last = fresh.events?.findLast((event) => event.type === "user" || event.type === "done" || event.type === "error");
     if (!last || last.type === "user") return false;
     renderHistory(fresh.events, fresh);
-    S.runId = null;
     if (fresh.budget) S.budget = fresh.budget;
     if (fresh.context) S.context = fresh.context;
     renderUsage();
@@ -1984,7 +1988,7 @@ async function restoreSavedRun(sessionId, signal, isCurrent) {
 
 export async function reattachIfNeeded(sessionId, opts = {}) {
   const isCurrent = () => S.sessionId === sessionId && (opts.isCurrent?.() ?? true);
-  if (!sessionId || (S.sending && !window.__abort?.signal.aborted)) return;
+  if (!sessionId || S.sending) return;
   let st = null;
   try { st = await api.runStatus(sessionId); } catch { return; }
   if (!isCurrent() || S.sending) return;
@@ -2003,9 +2007,8 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
     return;
   }
   if (S.sending || S.sessionId !== sessionId) return;
-  S.runId = st.runId;
-  S.sending = true;
-  setSendUI();
+  const run = startVisibleRun({ sessionId, id: st.runId, startedAt: st.startedAt || undefined });
+  const { controller: ctrl } = run;
   noteLine("这一轮还在跑（刷新前的任务已接上，下面是实时进度）");
   // 复核4#2：首次会话的欢迎页必须先让位（回放 user 事件会触发 addUser → clearStream），
   // 否则先创建的流节点会被那一下 clearStream 连带移除、后续增量全部写进脱管节点
@@ -2019,29 +2022,27 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
   let fullBuf = "";
   const c = {
     replay: true, // 重放路径：mode/compact 这类事件不弹提示（复核3#2，该说的卡已在历史里）
+    run,
     tools: new Map(),
     subs: new Map(),
     think: { node: null, text: "", started: 0 },
-    stats: createGenerationStats(st.startedAt || Date.now()),
+    stats: run.stats,
     getStream: () => ensureStream(), // 懒创建：首段内容到达才建节点，回答永远排在用户消息之后（复核5）
     setStream: (n) => (cur = n),
     getFull: () => fullBuf,
     setFull: (t) => (fullBuf = t),
   };
-  runStats = c.stats;
-  S.tokens = { input: 0, output: 0, cached: 0 };
-  const ctrl = new AbortController();
-  window.__abort = ctrl; // 切会话时断开本地订阅，停止任务时继续接收服务端的收尾事件
   let ended = false;
   let recoveredHistory = false;
   try {
     for await (const ev of followChatStream({
-      getRunId: () => st.runId,
+      getRunId: () => run.id,
       reopen: (since, expectedRunId) => api.chatEvents(sessionId, ctrl.signal, since, expectedRunId),
       signal: ctrl.signal,
-      onRetry: () => setResumingStream(true),
+      onRetry: () => setResumingStream(run, true),
     })) {
-      setResumingStream(false);
+      ctrl.signal.throwIfAborted();
+      setResumingStream(run, false);
       if (ev.type === "stream_end") ended = true;
       handleEvent(ev, c);
     }
@@ -2052,14 +2053,7 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
     }
   } finally {
     stopThink(c);
-    runStats = null;
-    liveStatsEl?.remove();
-    liveStatsEl = null;
-    window.__abort = null;
-    stopPending = false;
-    resumingStream = false;
-    S.sending = false;
-    setSendUI();
+    if (!finishVisibleRun(run)) return;
     // 回放渲染的是运行时流；跑完重取一次完整历史，分页状态（载入更早的游标）才对得上（复核3#3）
     if (ended && ctrl.signal.reason !== DETACHED && isCurrent() && !S.sending) {
       try {
@@ -2839,7 +2833,7 @@ export function attachmentsBusy() {
 }
 
 export function addFiles(files) {
-  if (awaitingSend) return;
+  if (runs.current?.awaiting) return;
   const revision = attachmentRevision;
   const isCurrent = () => revision === attachmentRevision;
   let pendingTextBytes = 0; // 还在读的文本附件合计大小：并发多选时也守住 200KB 线
@@ -2922,11 +2916,11 @@ export function clearAttachments() {
 
 // @ 提及：选中的文件直接把内容带上（太大/读不了就只留路径，让 agent 自己 fs_read）
 async function attachMention(path) {
-  if (awaitingSend || !path || S.texts.some((t) => t.name === "@" + path)) return;
+  if (runs.current?.awaiting || !path || S.texts.some((t) => t.name === "@" + path)) return;
   const texts = S.texts;
   try {
     const r = await api.fileText(path);
-    if (awaitingSend || S.texts !== texts) return;
+    if (runs.current?.awaiting || S.texts !== texts) return;
     const total = S.texts.reduce((a, t) => a + t.text.length, 0);
     if (total + r.text.length > 204800) return toast(`附件已满 200KB，${path} 只带路径`, "err");
     S.texts.push({ name: "@" + r.path, text: r.text });
@@ -3394,7 +3388,7 @@ export function initChat() {
   });
   window.addEventListener("beforeunload", saveDraftNow);
   txtEl().addEventListener("keydown", (e) => {
-    if (awaitingSend && !["Tab", "Escape"].includes(e.key)) return;
+    if (runs.current?.awaiting && !["Tab", "Escape"].includes(e.key)) return;
     // 中文/日文输入法组合期间，回车是「选词」不是「发送」——不拦就会把半截输入发出去（UX-001）
     if (e.isComposing || e.keyCode === 229) return;
     if (palOpen()) {
