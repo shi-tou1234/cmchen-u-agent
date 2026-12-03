@@ -2378,6 +2378,8 @@ test("v1.2.1 删正在跑的会话：先停这一轮、等收尾，然后真删�
   const del = await jfetch("/api/session?id=" + encodeURIComponent(sid), { method: "DELETE" });
   assert.equal(del.status, 200, "跑着的会话删除应当先停再删：" + JSON.stringify(await del.json().catch(() => ({}))));
   assert.ok(!fs.existsSync(path.join(HOME, "data", "sessions", sid + ".jsonl")), "文件应被删掉");
+  const replay = await jfetch("/api/chat-events?sessionId=" + sid);
+  assert.equal(replay.status, 404, "删除后也移除已结束的内存回放");
   // 收尾流程里的落盘不能把文件重新建出来（"删了又复活"的幽灵会话），等它写完了再查一次
   await new Promise((r) => setTimeout(r, 2500));
   assert.ok(!fs.existsSync(path.join(HOME, "data", "sessions", sid + ".jsonl")), "收尾落盘不该让会话复活");

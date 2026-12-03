@@ -9,14 +9,30 @@ function approvalOf(event) {
   return inner?.type === "confirm_request" ? inner.confirmId : undefined;
 }
 
+// 估算缓存权重。大文本只读长度，按双字节字符串计入，另计事件和字段开销。
+function retainedWeight(value, depth = 0) {
+  if (typeof value === "string") return 24 + 2 * value.length;
+  if (!value || typeof value !== "object") return 8;
+  if (depth >= 32) return Infinity;
+  let bytes = 64;
+  if (Array.isArray(value)) {
+    for (const item of value) bytes += 8 + retainedWeight(item, depth + 1);
+  } else {
+    for (const key of Object.keys(value)) bytes += 24 + 2 * key.length + retainedWeight(value[key], depth + 1);
+  }
+  return bytes;
+}
+
 export class RunFeed {
   events = [];
+  retainedBytes = 0;
   #clients = new Set();
   #approvals = [];
   #ended = false;
 
   emit(event) {
     if (approvalOf(event)) this.#approvals.push(this.events.length);
+    if (this.retainedBytes !== Infinity) this.retainedBytes += 8 + retainedWeight(event);
     this.events.push(event);
     for (const pump of this.#clients) pump();
   }

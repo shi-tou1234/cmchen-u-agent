@@ -11,7 +11,7 @@ import { genId } from "../util.mjs";
 import { runChecks, fixPrompt, checkSummary, CHECKS_MAX_FIX } from "../checks.mjs";
 import { DATA, UA_HOME, VERSION, checkpoints, confirmGate, registry, sessions } from "./runtime.mjs";
 import { contextInfoOf, findProvider, limitsOf, loadState, settingsReady } from "./state.mjs";
-import { approveHook, auditLine, briefArgs, hookIsTrusted, hookPromptDenied, running, savedPrefixes, sessionCmdAllow, stashFinished } from "./perm.mjs";
+import { approveHook, auditLine, briefArgs, finishedRuns, hookIsTrusted, hookPromptDenied, running, savedPrefixes, sessionCmdAllow } from "./perm.mjs";
 import { agentsMdOf, readMemory, readPersona, sessionLoopGuard, spillResult } from "./workspace.mjs";
 import { LOG_TYPES } from "../session-index.mjs";
 import { sendJson, sseHead } from "./reply.mjs";
@@ -421,7 +421,7 @@ async function handleChat(req, res, body) {
     emit({ type: "stream_end", sessionId, runId });
     // 已连接的页面发完自己的剩余事件后收尾。刚跑完才回来的页面仍可补看。
     feed.finish();
-    stashFinished(sessionId, run);
+    finishedRuns.set(sessionId, run);
     running.delete(sessionId);
     activityChanges.emit("change", "runs");
   }

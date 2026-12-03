@@ -207,6 +207,7 @@ export async function sendMessage(text, opts = {}) {
   let wasAborted = false;
   let accepted = false;
   let ended = false;
+  let recoveredHistory = false;
   let runId = "";
   awaitingSend = true;
   stopPending = false;
@@ -281,6 +282,10 @@ export async function sendMessage(text, opts = {}) {
     }
     if (!accepted) throw new Error("未收到服务确认，消息已保留");
   } catch (e) {
+    if (accepted && e.status === 404) {
+      recoveredHistory = await restoreSavedRun(sessionId, ctrl.signal, () => S.sessionId === sessionId);
+      if (recoveredHistory) return;
+    }
     if (!accepted && queued) {
       queued.failed = ctrl.signal.reason !== DETACHED;
       sendQueue.unshift(queued);
@@ -310,6 +315,7 @@ export async function sendMessage(text, opts = {}) {
     }
     setSendUI();
     if (!accepted || ctrl.signal.reason === DETACHED) return;
+    if (recoveredHistory) { drainQueueSoon(); return; }
     // 任务结果卡（评审）：干过活的轮次给一张小结，别让人翻工具日志
     try {
       const planItems = S.plan || [];
@@ -1958,6 +1964,24 @@ export function noteInterrupted() {
   noteLine("上一轮没有正常收尾——可能刷新过页面、断过网或重启过服务。先检查现场（已执行的命令、已落盘的改动），再决定继续还是重做。");
 }
 
+async function restoreSavedRun(sessionId, signal, isCurrent) {
+  if (signal.aborted || !isCurrent()) return false;
+  try {
+    const fresh = await api.session(sessionId, undefined, undefined, signal);
+    if (signal.aborted || !isCurrent() || fresh.runningTurn || fresh.interrupted) return false;
+    const last = fresh.events?.findLast((event) => event.type === "user" || event.type === "done" || event.type === "error");
+    if (!last || last.type === "user") return false;
+    renderHistory(fresh.events, fresh);
+    S.runId = null;
+    if (fresh.budget) S.budget = fresh.budget;
+    if (fresh.context) S.context = fresh.context;
+    renderUsage();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function reattachIfNeeded(sessionId, opts = {}) {
   const isCurrent = () => S.sessionId === sessionId && (opts.isCurrent?.() ?? true);
   if (!sessionId || (S.sending && !window.__abort?.signal.aborted)) return;
@@ -2009,6 +2033,7 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
   const ctrl = new AbortController();
   window.__abort = ctrl; // 切会话时断开本地订阅，停止任务时继续接收服务端的收尾事件
   let ended = false;
+  let recoveredHistory = false;
   try {
     for await (const ev of followChatStream({
       getRunId: () => st.runId,
@@ -2021,7 +2046,8 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
       handleEvent(ev, c);
     }
   } catch (e) {
-    if (ctrl.signal.reason !== DETACHED && isCurrent()) {
+    if (e.status === 404) recoveredHistory = await restoreSavedRun(sessionId, ctrl.signal, isCurrent);
+    if (!recoveredHistory && ctrl.signal.reason !== DETACHED && isCurrent()) {
       addError("直播断了：" + e.message + "（任务在服务端多半还在跑——切走再切回来就能重接）");
     }
   } finally {
@@ -2041,7 +2067,7 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
         if (isCurrent() && !S.sending) renderHistory(fresh.events, fresh);
       } catch { /* 重取失败就维持回放画面（下次刷新自愈） */ }
     }
-    if (ended && ctrl.signal.reason !== DETACHED && isCurrent()) drainQueueSoon();
+    if ((ended || recoveredHistory) && ctrl.signal.reason !== DETACHED && isCurrent()) drainQueueSoon();
   }
 }
 

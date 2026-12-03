@@ -54,7 +54,7 @@ export async function* followChatStream({ response, getRunId, reopen, signal, on
       if (!stream) stream = await reopen(cursor, getRunId());
       if (stream.status >= 400 && stream.status < 500) {
         stream.body?.cancel().catch(() => {});
-        failure = { terminal: true, error: new Error("续接失败（HTTP " + stream.status + "）") };
+        failure = { terminal: true, error: Object.assign(new Error("续接失败（HTTP " + stream.status + "）"), { status: stream.status }) };
       } else if (!stream.ok || !stream.body) {
         stream.body?.cancel().catch(() => {});
         failure = { error: new Error("续接失败（HTTP " + stream.status + "）") };

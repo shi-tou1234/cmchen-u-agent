@@ -847,6 +847,7 @@ export async function handleRequest(req, res, lifecycle) {
       } catch {
         return sendJson(res, 404, { error: "会话不存在" });
       }
+      finishedRuns.delete(id);
       checkpoints.drop(id); // 会话没了，它的检查点也没有意义
       const titles = loadTitles();
       if (titles[id] !== undefined) {

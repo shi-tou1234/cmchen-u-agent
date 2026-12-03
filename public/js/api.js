@@ -59,7 +59,7 @@ export const api = {
   workspaceStatus: () => get("/api/workspace-status"),
 
   sessions: () => get("/api/sessions"),
-  session: (id, provider, tail) => get("/api/session?id=" + encodeURIComponent(id) + (provider ? "&provider=" + encodeURIComponent(provider) : "") + (tail ? "&tail=" + tail : "")),
+  session: (id, provider, tail, signal) => req("/api/session?id=" + encodeURIComponent(id) + (provider ? "&provider=" + encodeURIComponent(provider) : "") + (tail ? "&tail=" + tail : ""), { signal }),
   // 向上补更早的历史（评审 #4）：before = 已载入的最早一条在可见事件里的下标
   sessionPage: (id, before, limit) => get("/api/session-page?id=" + encodeURIComponent(id) + "&before=" + (before || 0) + "&limit=" + (limit || 300)),
   renameSession: (id, title) => post("/api/session-rename", { id, title }),
