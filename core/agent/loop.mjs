@@ -61,6 +61,7 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
 
   try {
     while (steps < maxSteps) {
+      ctx.signal?.throwIfAborted();
       steps++;
       // 轮中压缩（对标 ZCode：每次模型请求前做一次上下文/token 判断）：
       // 单轮不再限步数后，长任务会在中途逼近上下文窗口——到阈值就先压一遍再问模型，别等它报超限。
@@ -74,6 +75,7 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
           }
         } catch {} // 压缩失败绝不能挡住这一轮
       }
+      ctx.signal?.throwIfAborted();
       let roundText = "";
       let roundThink = "";
       let thinkMs = 0;
@@ -277,8 +279,9 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
             const batch = await runHookBatch(
               preMatches,
               { hook_event_name: "PreToolUse", session_id: ctx.sessionId || "", cwd: ctx.workspace, tool_name: tc.name, tool_input: tc.args || {} },
-              { cwd: ctx.workspace, shouldRun: hookAllowed, onEvent: (e) => events.push(e) }
+              { cwd: ctx.workspace, signal: ctx.signal, shouldRun: hookAllowed, onEvent: (e) => events.push(e) }
             );
+            ctx.signal?.throwIfAborted();
             for (const e of events) yield e;
             if (batch.blocked) {
               results[idx] = applyNote(idx, `被项目 hook 拦下：${batch.reason}`);
@@ -342,6 +345,7 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
       if (buf.length) batches.push(buf);
 
       for (const chunk of batches) {
+        ctx.signal?.throwIfAborted();
         const q = [];
         let settled = 0;
         const promises = chunk.map((job) =>
@@ -372,12 +376,12 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
           if (out.ok && preNotes.has(idx)) text += `\n（hook 补充：${preNotes.get(idx)}）`;
           // ── v0.9.9 PostToolUse hooks：只看不做主（可补上下文；自己出错只上报，不拦工具）──
           const postMatchesForTool = postMatchesByIdx.get(idx) || [];
-          if (postMatchesForTool.length) {
+          if (postMatchesForTool.length && !ctx.signal?.aborted) {
             const events = [];
             const pb = await runHookBatch(
               postMatchesForTool,
               { hook_event_name: "PostToolUse", session_id: ctx.sessionId || "", cwd: ctx.workspace, tool_name: tc.name, tool_input: tc.args || {}, tool_result: String(text).slice(0, 20000), ok: out.ok },
-              { cwd: ctx.workspace, shouldRun: hookAllowed, onEvent: (e) => events.push(e) }
+              { cwd: ctx.workspace, signal: ctx.signal, shouldRun: hookAllowed, onEvent: (e) => events.push(e) }
             );
             for (const e of events) yield e;
             if (pb.context) text += `\n（hook 补充：${pb.context}）`;

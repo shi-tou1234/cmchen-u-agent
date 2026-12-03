@@ -1,6 +1,7 @@
 // 一轮对话的服务端主流程（POST /api/chat）
 // （2026-10-15 从 server.mjs 拆出；一个功能一个文件）
 import path from "node:path";
+import { activityChanges } from "../activity.mjs";
 import { normalizeBase } from "../providers.mjs";
 import { buildHistory, budgetOf, rewindRanges, isDropped, wasLastTurnAborted, wasTurnInterrupted, estTokens, toolsTokensOf } from "../context.mjs";
 import { loadSkills, skillsPromptSection } from "../skills.mjs";
@@ -12,7 +13,8 @@ import { DATA, UA_HOME, VERSION, checkpoints, confirmGate, registry, sessions } 
 import { contextInfoOf, findProvider, limitsOf, loadState, settingsReady } from "./state.mjs";
 import { approveHook, auditLine, briefArgs, hookIsTrusted, hookPromptDenied, running, savedPrefixes, sessionCmdAllow, stashFinished } from "./perm.mjs";
 import { agentsMdOf, readMemory, readPersona, sessionLoopGuard, spillResult } from "./workspace.mjs";
-import { LOG_TYPES, sendJson, sse, sseHead } from "./reply.mjs";
+import { LOG_TYPES } from "../session-index.mjs";
+import { sendJson, sse, sseHead } from "./reply.mjs";
 import { pruneCheckpointsSoon, snapPathsOf } from "./checkpoints.mjs";
 import { GOAL_MAX_JUDGE, autoTitle, judgeGoal, lastGoal, pickAssist } from "./assist.mjs";
 import { agentRunWithOverflowRetry, autoCompactIfNeeded, compactSession, keepTokensOf, keepUserBudgetOf, patchCurrentUser } from "./compact.mjs";
@@ -135,10 +137,11 @@ async function handleChat(req, res, body) {
   if (turnReminderText) logEmit({ type: "turn_context", text: turnReminderText }); // 与上面那条 user 成对（缓存前缀要逐字稳定）
 
   emit({ type: "session", sessionId, provider: provider.name, providerId: provider.id || "", runId, startedAt: run.startedAt, mode, budget, context });
+  activityChanges.emit("change", "runs");
 
   // 上下文涨到阈值（默认 80%）就自动压缩一遍再问模型——别等模型报超限，也别让人手动盯着用量条
   try {
-    const auto = await autoCompactIfNeeded(sessionId, provider, st, limitsWithOverhead);
+    const auto = await autoCompactIfNeeded(sessionId, provider, st, limitsWithOverhead, abort.signal);
     if (auto) {
       emit({ type: "compact", auto: true, before: auto.before, after: auto.after, summary: auto.summary });
       pastEvents = sessions.read(sessionId);
@@ -201,7 +204,7 @@ async function handleChat(req, res, body) {
           if (b.tokens < b.limitTokens * threshold) return null;
           const p = pickAssist(st, provider);
           if (!p) return null; // 没有可用模型（离线演示）就不硬压
-          const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, mid: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits) });
+          const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, mid: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits), signal: abort.signal });
           used++;
           lastAt = step;
           const rebuilt = patchCurrentUser(buildHistory(sessions.read(sessionId)), outgoingText, images);
@@ -218,15 +221,16 @@ async function handleChat(req, res, body) {
         const settle = (v) => {
           if (confirmGate.pending.get(id)?.timer === timer) confirmGate.pending.delete(id);
           clearTimeout(timer);
+          abort.signal.removeEventListener("abort", onAbort);
           resolve(v);
         };
         const timer = setTimeout(() => settle({ ok: false, note: "", timeout: true }), Number(process.env.UA_CONFIRM_TIMEOUT_MS) || 120000);
         // 这一轮被中止（点停止 / 删会话）：确认弹窗不该继续干等 2 分钟超时——立刻按拒绝放行，
         // 主循环才能收尾、running 才能摘锁（否则「停止」后还要挂两分钟，删会话也删不动）
         const onAbort = () => settle({ ok: false, note: "", aborted: true });
+        confirmGate.pending.set(id, { resolve: settle, info: { ...info, id, ts: new Date().toISOString() }, timer });
         if (abort.signal.aborted) onAbort();
         else abort.signal.addEventListener("abort", onAbort, { once: true });
-        confirmGate.pending.set(id, { resolve, info: { ...info, id, ts: new Date().toISOString() }, timer });
       });
       // 网页可以给这句确认附一句话：批准时是补充要求，拒绝时是理由，都会转给模型
       return { id, done: p.then((v) => (sessions.append(sessionId, { type: "confirm_result", confirmId: id, approved: v.ok, note: v.note || "" }), v)) };
@@ -263,7 +267,7 @@ async function handleChat(req, res, body) {
     try {
       const p = pickAssist(st, provider);
       if (p) {
-        const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits) });
+        const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits), signal: abort.signal });
         emit({ type: "compact", auto: true, before: r.before, keptMsgs: r.keptMsgs, summary: r.summary });
       }
       runMessages = patchCurrentUser(buildHistory(sessions.read(sessionId)), outgoingText, images);
@@ -273,6 +277,7 @@ async function handleChat(req, res, body) {
     }
   };
   try {
+    abort.signal.throwIfAborted();
     // ── v0.9.9 UserPromptSubmit hooks：可以拦下这条消息，也可以往上下文里补一段 ──
     {
       const srcs = loadHookSources({ workspace: st.workspace, uaHome: UA_HOME });
@@ -304,9 +309,10 @@ async function handleChat(req, res, body) {
         const batch = await runHookBatch(
           matches,
           { hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd: st.workspace, prompt: text },
-          { cwd: st.workspace, shouldRun: allowed, onEvent: (e) => hookEvents.push(e) }
+          { cwd: st.workspace, signal: abort.signal, shouldRun: allowed, onEvent: (e) => hookEvents.push(e) }
         );
         for (const e of hookEvents) emit(e);
+        abort.signal.throwIfAborted();
         if (batch.blocked) {
           const msg = `被项目 hook 拦下了这条消息：${batch.reason}`;
           sessions.append(sessionId, { type: "error", message: msg });
@@ -365,7 +371,7 @@ async function handleChat(req, res, body) {
       let autoFix = "";
       const checksOn = st.checks?.auto !== false && (st.checks?.test || st.checks?.lint);
       if (checksOn && changedThisPass && !abort.signal.aborted) {
-        const check = await runChecks(st.checks, st.workspace);
+        const check = await runChecks(st.checks, st.workspace, "", abort.signal);
         sessions.append(sessionId, { type: "check", ...check });
         emit({ type: "check", ...check, summary: checkSummary(check) });
         if (!check.skipped && !check.ok) {
@@ -382,7 +388,7 @@ async function handleChat(req, res, body) {
       if (autoFix) {
         sessions.append(sessionId, { type: "user", text: autoFix, auto: true });
         emit({ type: "auto_fix", round: fixRounds, message: autoFix.slice(0, 300) });
-        runMessages = [...buildHistory(sessions.read(sessionId)), { role: "user", text: autoFix }];
+        runMessages = buildHistory(sessions.read(sessionId));
         continue;
       }
       // 完成标准判定（对标 MiMo /goal）：没达成就在这一轮里继续催，最多 GOAL_MAX_JUDGE 次
@@ -395,11 +401,11 @@ async function handleChat(req, res, body) {
           .filter((e) => e.type === "change")
           .map((e) => e.rel)
           .filter(Boolean);
-        verdict = await judgeGoal(provider, st, goal, replyText, [...new Set(rels)]);
+        verdict = await judgeGoal(provider, st, goal, replyText, [...new Set(rels)], abort.signal);
       } catch {
         verdict = null;
       }
-      if (!verdict) break;
+      if (abort.signal.aborted || !verdict) break;
       sessions.append(sessionId, { type: "goal_check", met: verdict.met, reason: verdict.reason });
       emit({ type: "goal_check", met: verdict.met, reason: verdict.reason, text: goal });
       if (verdict.met) break;
@@ -408,32 +414,32 @@ async function handleChat(req, res, body) {
         "完成标准还没达成（判定意见：" + (verdict.reason || "缺少实据") + "）。\n完成标准：" + goal + "\n请继续做，直到真有实据（命令输出/测试结果/文件内容）能证明达成；别只是说'已完成'。";
       sessions.append(sessionId, { type: "user", text: nudge, auto: true });
       emit({ type: "auto_fix", round: judgeRounds, goal: true, message: nudge.slice(0, 300) });
-      runMessages = [...buildHistory(sessions.read(sessionId)), { role: "user", text: nudge }];
+      runMessages = buildHistory(sessions.read(sessionId));
     }
   } catch (e) {
-    sessions.append(sessionId, { type: "error", message: e.message });
-    emit({ type: "error", message: e.message });
+    if (!abort.signal.aborted) logEmit({ type: "error", message: e.message });
   } finally {
+    if (abort.signal.aborted) pendingDone = { ...pendingDone, type: "done", text: pendingDone?.text || replyText || "已中止。", aborted: true };
     if (pendingDone) { sessions.append(sessionId, pendingDone); emit(pendingDone); }
-    running.delete(sessionId);
     // 一轮跑完上下文又长了：把最新的预算推回去，前端那根用量条才是活的
     try {
-      emit({ type: "budget", budget: budgetOf(buildHistory(sessions.read(sessionId)), limitsWithOverhead), context });
+      emit({ type: "budget", budget: sessions.budget(sessionId, limitsWithOverhead), context });
     } catch {}
     emit({ type: "stream_end", sessionId, runId });
     try { if (!res.writableEnded) res.end(); } catch {}
     // 给重接连上来的页面也收尾；这一轮的留底转进 finishedRuns——跑完才回来的用户能补看
     for (const c of run.clients) {
-      try { sse(c, { type: "stream_end", sessionId, runId }); } catch {}
       try { c.end(); } catch {}
     }
     run.clients.clear();
     stashFinished(sessionId, run);
+    running.delete(sessionId);
+    activityChanges.emit("change", "runs");
   }
   // 流已关，起标题在后台跑：不拖慢这轮回复，写进 titles.json 后前端下次刷会话列表就能看到
-  autoTitle(sessionId, text, replyText, provider, st).catch(() => {});
+  if (!abort.signal.aborted) autoTitle(sessionId, text, replyText, provider, st).catch(() => {});
   } catch (e) {
-    running.delete(sessionId); // 兜底（见上）：起始阶段的异常也要摘锁，再照旧交给请求级 catch 回 500
+    if (running.delete(sessionId)) activityChanges.emit("change", "runs");
     throw e;
   }
 }

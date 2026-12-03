@@ -69,6 +69,7 @@ export const api = {
   abort: (sessionId, runId) => post("/api/abort", { sessionId, runId }),
   // 评审 #5：断线重接——在跑任务的状态与事件流（返回原始 Response，调用方读 SSE）
   runs: () => get("/api/runs"),
+  activity: (signal) => fetch("/api/activity", { credentials: "same-origin", cache: "no-store", signal }),
   runStatus: (sessionId) => get("/api/run-status?sessionId=" + encodeURIComponent(sessionId)),
   chatEvents(sessionId, signal, since = 0) {
     return fetch("/api/chat-events?sessionId=" + encodeURIComponent(sessionId) + "&since=" + (since || 0), { credentials: "same-origin", signal });

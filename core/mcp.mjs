@@ -4,6 +4,7 @@
 // 风险默认 high（外部工具干什么我们不知道，默认每次都要确认；信任的服务器可在配置里写 "risk": "medium"/"low"）。
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { terminateProcessTree } from "./shellutil.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
 const INIT_TIMEOUT_MS = 15000;
@@ -64,6 +65,7 @@ class McpServer {
       this.error = "启动失败：" + e.message;
       return;
     }
+    this.closed = new Promise((resolve) => this.proc.once("close", resolve));
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
     this.proc.stdout.on("data", (d) => this._feed(d));
@@ -119,20 +121,8 @@ class McpServer {
   stop() {
     const p = this.proc;
     this.proc = null;
-    if (!p) return;
-    // 已经退出的进程/没起来的 spawn：别再按旧 PID 发 taskkill——PID 可能已被系统复用给别的进程，误杀就出大事
-    if (p.exitCode !== null || p.pid === undefined) {
-      try { p.kill(); } catch {}
-      return;
-    }
-    try {
-      if (WIN) {
-        // cmd.exe 壳（见 spawnPlan）：kill 只终止壳、子进程会变孤儿，用 /T 连子进程一起带走
-        spawn("taskkill", ["/F", "/T", "/PID", String(p.pid)], { windowsHide: true });
-      } else {
-        p.kill();
-      }
-    } catch {}
+    if (p) terminateProcessTree(p);
+    return this.closed;
   }
 
   _send(obj) {
@@ -196,6 +186,7 @@ export class McpHub {
   constructor({ version } = {}) {
     this.version = version;
     this.servers = new Map(); // name → McpServer
+    this.stopping = new Set();
   }
 
   // 应用一份配置：{ servers: { name: def } }；返回全部状态
@@ -235,7 +226,13 @@ export class McpHub {
   }
 
   stop() {
-    for (const s of this.servers.values()) s.stop();
+    for (const s of this.servers.values()) {
+      const closed = s.stop();
+      if (!closed) continue;
+      this.stopping.add(closed);
+      closed.then(() => this.stopping.delete(closed));
+    }
     this.servers.clear();
+    return Promise.all(this.stopping);
   }
 }

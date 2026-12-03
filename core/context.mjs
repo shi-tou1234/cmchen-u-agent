@@ -265,12 +265,9 @@ export function wasTurnInterrupted(events) {
 
 // 预算：按「这个模型真实能吃多少 token」算占比，而不是拿一个写死的字数上限吓唬人。
 // opts: { limitTokens 可用预算, windowTokens 模型窗口, overheadTokens 固定开销 }
-export function budgetOf(messages, opts = {}) {
-  const limitTokens = Number(opts.limitTokens) > 0 ? Number(opts.limitTokens) : DEFAULT_LIMIT_TOKENS;
-  const windowTokens = Number(opts.windowTokens) > 0 ? Number(opts.windowTokens) : limitTokens;
-  const overheadTokens = Number.isFinite(Number(opts.overheadTokens)) && Number(opts.overheadTokens) >= 0 ? Number(opts.overheadTokens) : DEFAULT_OVERHEAD_TOKENS;
+export function historyUsage(messages) {
   let chars = 0;
-  let tokens = overheadTokens;
+  let tokens = 0;
   for (const m of messages || []) {
     chars += (m.text || "").length;
     tokens += estTokens(m.text) + 4; // 每条消息一点固定开销
@@ -289,9 +286,17 @@ export function budgetOf(messages, opts = {}) {
       tokens += m.images.length * 900; // 图片按 900 token/张估（约 1MP）
     }
   }
+  return { chars, tokens };
+}
+
+export function budgetFromUsage(usage, opts = {}) {
+  const limitTokens = Number(opts.limitTokens) > 0 ? Number(opts.limitTokens) : DEFAULT_LIMIT_TOKENS;
+  const windowTokens = Number(opts.windowTokens) > 0 ? Number(opts.windowTokens) : limitTokens;
+  const overheadTokens = Number.isFinite(Number(opts.overheadTokens)) && Number(opts.overheadTokens) >= 0 ? Number(opts.overheadTokens) : DEFAULT_OVERHEAD_TOKENS;
+  const tokens = overheadTokens + usage.tokens;
   const pct = limitTokens ? Math.round((tokens / limitTokens) * 100) : 0;
   return {
-    chars: Math.round(chars),
+    chars: Math.round(usage.chars),
     tokens,
     limitTokens,
     windowTokens,
@@ -300,6 +305,10 @@ export function budgetOf(messages, opts = {}) {
     warn: tokens > limitTokens * 0.8, // 到 80% 就该提醒压缩了
     over: tokens > limitTokens,
   };
+}
+
+export function budgetOf(messages, opts = {}) {
+  return budgetFromUsage(historyUsage(messages), opts);
 }
 
 // 生成给模型看的压缩请求。结构照 OpenCode 的交接摘要模板（Objective/Requirements/Decisions/

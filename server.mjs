@@ -4,7 +4,19 @@ import http from "node:http";
 import { handleRequest } from "./core/server/routes.mjs";
 import { registry } from "./core/server/runtime.mjs";
 
-const server = http.createServer(handleRequest);
+const requests = new Set();
+const lifecycle = {
+  draining: false,
+  hasOtherRequests: (current) => [...requests].some((req) => req !== current),
+  close: () => server.close(),
+};
+const server = http.createServer((req, res) => {
+  const track = req.url !== "/api/health" && !lifecycle.draining;
+  if (track) requests.add(req);
+  handleRequest(req, res, lifecycle)
+    .catch(() => res.destroy())
+    .finally(() => requests.delete(req));
+});
 // 端口：UA_PORT 优先，被占则往后找
 const startPort = Number(process.env.UA_PORT) || 3080;
 function listen(port, tries = 11) {

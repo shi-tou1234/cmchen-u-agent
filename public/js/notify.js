@@ -1,4 +1,4 @@
-// 注意力提醒：页面不在眼前时，用系统通知 + 标题闪烁喊人。
+// 注意力提醒：页面不在眼前时，更新标题并发出系统通知。
 // 对标 Crush/OpenCode 的做法——只在页签被切走时才打扰你，且四个事件分开：
 // 需要批准 / 跑完了 / 出错了 / 子任务结束。
 const KEY = "ua_notify";
@@ -27,30 +27,25 @@ export function askPermission() {
   }
 }
 
-let flashTimer = null;
-const baseTitle = () => "u-agent · 随身 AI";
-function flash(text) {
-  if (!document.hidden) return;
-  if (flashTimer) clearInterval(flashTimer);
-  let on = false;
-  flashTimer = setInterval(() => {
-    on = !on;
-    document.title = on ? "🔔 " + text : baseTitle();
-  }, 1200);
-  const stop = () => {
-    if (flashTimer) clearInterval(flashTimer);
-    flashTimer = null;
-    document.title = baseTitle();
-  };
-  window.addEventListener("focus", stop, { once: true });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) stop(); }, { once: true });
+let titleBeforeNotice = null;
+function markTitle(text) {
+  if (titleBeforeNotice === null) {
+    titleBeforeNotice = document.title;
+    const clear = () => {
+      if (document.hidden) return;
+      document.title = titleBeforeNotice;
+      titleBeforeNotice = null;
+      document.removeEventListener("visibilitychange", clear);
+    };
+    document.addEventListener("visibilitychange", clear);
+  }
+  document.title = "🔔 " + text;
 }
 
 // 长任务跑起来后如果人被切走，就发一条；页面在前台时什么都不做
 export function ping(title, body) {
-  if (!notifyOn()) return;
-  flash(title);
-  if (!document.hidden) return;
+  if (!notifyOn() || !document.hidden) return;
+  markTitle(title);
   if (!notifyGranted()) return;
   try {
     const n = new Notification(title, { body: String(body || "").slice(0, 120), tag: "u-agent" });

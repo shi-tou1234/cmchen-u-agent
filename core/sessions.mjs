@@ -1,7 +1,12 @@
 // 会话追加日志（JSONL，全在 U 盘 data/sessions/）。core/sessions.mjs
 import fs from "node:fs";
 import path from "node:path";
-import { genId, nowTs } from "./util.mjs";
+import { nowTs } from "./util.mjs";
+import { budgetFromUsage } from "./context.mjs";
+import { parseLogEvent, sameLogVersion, SessionIndex } from "./session-index.mjs";
+
+const MAX_INDEXES = 8;
+const MAX_INDEXED_EVENTS = 160_000;
 
 // 只读文件头部取首行标题：会话一多，列表每次都整读所有日志太亏（U 盘上尤其）
 function firstLineTitle(fp) {
@@ -32,6 +37,7 @@ export class Sessions {
   constructor(dir) {
     this.dir = dir;
     this._headCache = new Map(); // 文件名 → { mtimeMs, size, title }：没变过的文件不重读
+    this._indexes = new Map();
     fs.mkdirSync(dir, { recursive: true });
   }
 
@@ -48,7 +54,32 @@ export class Sessions {
 
   append(id, event) {
     if (!fs.existsSync(this.dir)) fs.mkdirSync(this.dir, { recursive: true }); // 运行中目录被删时自愈
-    fs.appendFileSync(this.fileOf(id), JSON.stringify({ ts: nowTs(), ...event }) + "\n", "utf8");
+    const file = this.fileOf(id);
+    const record = { ts: nowTs(), ...event };
+    const line = JSON.stringify(record) + "\n";
+    const index = this._indexes.get(id);
+    if (!index?.terminated) {
+      this._indexes.delete(id);
+      fs.appendFileSync(file, line, "utf8");
+      return;
+    }
+    // 用同一个句柄验证写入前后的版本，避免把别的进程的修改误当成本次追加。
+    this._indexes.delete(id);
+    const fd = fs.openSync(file, "a");
+    try {
+      let before;
+      try { before = fs.fstatSync(fd); } catch {}
+      fs.appendFileSync(fd, line, "utf8");
+      if (!before || !index.matches(before)) return;
+      let after;
+      try { after = fs.fstatSync(fd); } catch { return; }
+      if (after.size !== before.size + Buffer.byteLength(line)) return;
+      index.add(record, before.size, after.size - 1);
+      index.setVersion(after);
+      this.#rememberIndex(id, index);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   read(id) {
@@ -58,13 +89,78 @@ export class Sessions {
       .readFileSync(f, "utf8")
       .split("\n")
       .filter((l) => l.trim())
-      .map((l) => {
-        try {
-          return JSON.parse(l);
-        } catch {
-          return { ts: nowTs(), type: "corrupt", raw: l.slice(0, 200) };
+      .map(parseLogEvent);
+  }
+
+  #rememberIndex(id, index) {
+    this._indexes.delete(id);
+    if (index.visible.length > MAX_INDEXED_EVENTS) return;
+    this._indexes.set(id, index);
+    let total = 0;
+    for (const cached of this._indexes.values()) total += cached.visible.length;
+    for (const [oldest, cached] of this._indexes) {
+      if (this._indexes.size <= MAX_INDEXES && total <= MAX_INDEXED_EVENTS) break;
+      this._indexes.delete(oldest);
+      total -= cached.visible.length;
+    }
+  }
+
+  #indexed(id, measure, read) {
+    const file = this.fileOf(id);
+    let fd;
+    try {
+      fd = fs.openSync(file, "r");
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+      this._indexes.delete(id);
+      const empty = new SessionIndex(null);
+      empty.usage = { chars: 0, tokens: 0 };
+      return read(empty, null, []);
+    }
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const version = fs.fstatSync(fd);
+        let index = this._indexes.get(id);
+        let events;
+        if (!index?.matches(version) || (measure && !index.usage)) {
+          ({ index, events } = SessionIndex.scan(fd, version, measure));
         }
-      });
+        const result = read(index, fd, events);
+        if (sameLogVersion(version, fs.fstatSync(fd))) {
+          this.#rememberIndex(id, index);
+          return result;
+        }
+        this._indexes.delete(id);
+      }
+      throw new Error("读取会话期间日志发生变化");
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  page(id, { before = Infinity, limit = Infinity, beforeLog = Infinity, budgetOptions } = {}) {
+    return this.#indexed(id, !!budgetOptions, (index, fd, parsed) => {
+      const total = index.beforeLog(beforeLog);
+      const to = Math.floor(Math.min(before, total));
+      const from = Math.max(0, to - Math.floor(limit));
+      return {
+        events: index.readPage(fd, from, to, parsed),
+        total,
+        from,
+        interrupted: index.interrupted,
+        ...(budgetOptions ? { budget: budgetFromUsage(index.usage, budgetOptions) } : {}),
+      };
+    });
+  }
+
+  budget(id, options) {
+    return this.#indexed(id, true, (index) => budgetFromUsage(index.usage, options));
+  }
+
+  remove(id) {
+    fs.rmSync(this.fileOf(id), { force: true });
+    this._indexes.delete(id);
+    this._headCache.delete(`${id}.jsonl`);
   }
 
   // 从某条消息处「分叉」出一份新会话（原会话不动）：复制 0..atIndex 的事件 + 一条 fork 标记。

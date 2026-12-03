@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { terminateProcessTree } from "./shellutil.mjs";
 
 export const HOOK_EVENTS = ["UserPromptSubmit", "PreToolUse", "PostToolUse"];
 const DEFAULT_TIMEOUT = 10000;
@@ -67,7 +68,8 @@ export function matchHooks(sources, event, toolName = "") {
 }
 
 // 跑单个 hook。返回 {block, reason, context, ms, code}
-export function runHook(hook, payload, { cwd } = {}) {
+export function runHook(hook, payload, { cwd, signal } = {}) {
+  signal?.throwIfAborted();
   return new Promise((resolve) => {
     const t0 = Date.now();
     let child;
@@ -84,10 +86,13 @@ export function runHook(hook, payload, { cwd } = {}) {
     let out = "";
     let err = "";
     let done = false;
-    const finish = (code, timedOut) => {
+    let timedOut = false;
+    const onAbort = () => terminateProcessTree(child);
+    const finish = (code) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       const parsed = lastJson(out);
       const block = !timedOut && (code === 2 || parsed?.decision === "block");
       let reason = "";
@@ -97,15 +102,17 @@ export function runHook(hook, payload, { cwd } = {}) {
       resolve({ block, reason, context: String(parsed?.additionalContext || "").slice(0, 4000), ms: Date.now() - t0, code });
     };
     const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      finish(-1, true);
+      timedOut = true;
+      terminateProcessTree(child);
     }, hook.timeoutMs);
-    child.on("error", (e) => { err = e.message; finish(-1, false); });
-    child.on("exit", (code) => finish(code, false));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.on("error", (e) => { err = e.message; finish(-1); });
+    child.on("close", (code) => finish(code ?? -1));
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
+    child.stdin.on("error", () => {});
     try {
       child.stdin.write(JSON.stringify(payload) + "\n");
       child.stdin.end();
@@ -115,11 +122,12 @@ export function runHook(hook, payload, { cwd } = {}) {
 
 // 顺序跑一批 hook：第一个拦截即停；上下文合并。shouldRun 由调用方给（信任筛选用）。
 // onEvent 收 {type:"hook", event, source, command, block, ms, reason}——调用方转发给界面。
-export async function runHookBatch(matches, payload, { cwd, shouldRun, onEvent } = {}) {
+export async function runHookBatch(matches, payload, { cwd, shouldRun, onEvent, signal } = {}) {
   const notes = [];
   for (const m of matches) {
     if (shouldRun && !shouldRun(m.source)) continue;
-    const r = await runHook(m.hook, payload, { cwd });
+    const r = await runHook(m.hook, payload, { cwd, signal });
+    if (signal?.aborted) break;
     onEvent?.({ type: "hook", event: payload.hook_event_name || "", source: m.source.kind, command: m.hook.command, block: r.block, ms: r.ms, reason: r.reason || "" });
     if (r.block) return { blocked: true, reason: r.reason || "被 hook 拦截", context: notes.join("\n") };
     if (r.reason) onEvent?.({ type: "hook", event: payload.hook_event_name || "", source: m.source.kind, command: m.hook.command, block: false, ms: r.ms, reason: r.reason, warn: true });

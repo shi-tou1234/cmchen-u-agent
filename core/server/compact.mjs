@@ -54,7 +54,7 @@ async function* agentRunWithOverflowRetry({ provider, messages, registry, ctx, o
       yield* runAgent({ provider, messages: msgs, registry, ctx });
       return;
     } catch (e) {
-      const next = isContextOverflowError(e.message) && onOverflow ? await onOverflow() : null;
+      const next = !ctx.signal?.aborted && isContextOverflowError(e.message) && onOverflow ? await onOverflow() : null;
       if (!next) throw e;
       msgs = next;
     }
@@ -68,7 +68,8 @@ async function* agentRunWithOverflowRetry({ provider, messages, registry, ctx, o
 // ② 摘要是**滚动更新**的：拿上一份摘要做底合并新进展，老信息不丢；
 // ③ 摘要格式换成七段式交接模板（目标/要求/决定/进度/下一步/相关文件/不能丢的上下文）。
 // 压缩请求本身撞上超限就丢最旧一段再试（对标 Codex 的 remove_first_item 重试）。
-async function compactSession(sessionId, provider, { keepTokens = 0, instruction = "", auto = false, mid = false, keepBudgetTokens = 0 } = {}) {
+async function compactSession(sessionId, provider, { keepTokens = 0, instruction = "", auto = false, mid = false, keepBudgetTokens = 0, signal } = {}) {
+  signal?.throwIfAborted();
   const events = sessions.read(sessionId);
   const at = [];
   const msgs = buildHistory(events, at);
@@ -100,10 +101,13 @@ async function compactSession(sessionId, provider, { keepTokens = 0, instruction
   const runSummary = async (dropMore) => {
     let out = "";
     const part = toSummarize.slice(dropMore);
-    for await (const ev of streamChat(provider, [{ role: "user", text: compactPrompt(part, { instruction, prevSummary: prev?.summary || "" }) }], [], AbortSignal.timeout(90000))) {
+    const timeout = AbortSignal.timeout(90000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    for await (const ev of streamChat(provider, [{ role: "user", text: compactPrompt(part, { instruction, prevSummary: prev?.summary || "" }) }], [], requestSignal)) {
       if (ev.type === "text") out += ev.delta;
       else if (ev.type === "error") throw new Error(ev.message);
     }
+    requestSignal.throwIfAborted();
     return out.trim();
   };
   let summary = "";
@@ -112,10 +116,12 @@ async function compactSession(sessionId, provider, { keepTokens = 0, instruction
       summary = await runSummary(drop);
       break;
     } catch (e) {
+      signal?.throwIfAborted();
       if (drop < 12 && isContextOverflowError(e.message)) continue; // 丢最旧的两条再试
       throw e;
     }
   }
+  signal?.throwIfAborted();
   if (!summary) throw new Error("模型没有返回摘要");
   sessions.append(sessionId, {
     type: "compact",
@@ -131,7 +137,7 @@ async function compactSession(sessionId, provider, { keepTokens = 0, instruction
 }
 
 // 上下文涨到阈值（默认 80%）就自动压缩一遍再问模型——别等模型报超限，也别让人盯着用量条手动点
-async function autoCompactIfNeeded(sessionId, provider, st, limits) {
+async function autoCompactIfNeeded(sessionId, provider, st, limits, signal) {
   const threshold = Number(st.autoCompactAt);
   if (!(threshold > 0)) return null; // 0 = 关
   const events = sessions.read(sessionId);
@@ -142,7 +148,7 @@ async function autoCompactIfNeeded(sessionId, provider, st, limits) {
   const p = pickAssist(st, provider);
   if (!p) return null; // 没有可用模型（离线演示）就不硬压，留给手动
   try {
-    const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits) });
+    const r = await compactSession(sessionId, { ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, { auto: true, keepTokens: keepTokensOf(st, limits), keepBudgetTokens: keepUserBudgetOf(limits), signal });
     return { summary: r.summary, before: r.before, after: budgetOf(buildHistory(sessions.read(sessionId)), limits) };
   } catch {
     return null; // 自动压缩失败就当没发生，绝不能挡住这一轮

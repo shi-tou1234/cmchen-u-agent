@@ -1,0 +1,136 @@
+import fs from "node:fs";
+import { buildHistory, historyUsage } from "./context.mjs";
+import { nowTs } from "./util.mjs";
+
+export const LOG_TYPES = new Set(["user", "turn_context", "assistant_message", "reasoning", "tool_call", "tool_result", "confirm_request", "confirm_result", "error", "done", "mode", "subagent_start", "subagent_summary", "plan", "change", "change_revert", "rewind", "check", "goal", "goal_check"]);
+const CONTEXT_TYPES = new Set(["user", "turn_context", "assistant_message", "tool_call", "tool_result", "rewind", "compact"]);
+const READ_BLOCK = 256 * 1024;
+const MERGE_GAP = 4096;
+
+export function parseLogEvent(line) {
+  try {
+    const value = JSON.parse(line);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {}
+  return { ts: nowTs(), type: "corrupt", raw: line.slice(0, 200) };
+}
+
+export function sameLogVersion(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.birthtimeMs === b.birthtimeMs && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+function fill(fd, buffer, offset, length) {
+  let read = 0;
+  while (read < length) {
+    const n = fs.readSync(fd, buffer, read, length - read, offset + read);
+    if (!n) throw new Error("读取会话期间日志被截断");
+    read += n;
+  }
+}
+
+// 冷读一遍物理行。偏移按字节计算，跨块的长行只在完整后解码。
+function scanLines(fd, size, visit) {
+  const buffer = Buffer.allocUnsafe(Math.min(READ_BLOCK, size));
+  let start = 0;
+  let fragments = [];
+  for (let offset = 0; offset < size; offset += READ_BLOCK) {
+    const length = Math.min(READ_BLOCK, size - offset);
+    fill(fd, buffer, offset, length);
+    const chunk = buffer.subarray(0, length);
+    let cursor = 0;
+    for (let end; (end = chunk.indexOf(10, cursor)) !== -1;) {
+      const tail = chunk.subarray(cursor, end);
+      const line = fragments.length ? Buffer.concat([...fragments, tail]) : tail;
+      visit(line, start, offset + end);
+      fragments = [];
+      cursor = end + 1;
+      start = offset + cursor;
+    }
+    if (cursor < length) fragments.push(Buffer.from(chunk.subarray(cursor)));
+  }
+  if (fragments.length) visit(Buffer.concat(fragments), start, size);
+  return start === size;
+}
+
+export class SessionIndex {
+  constructor(version) {
+    this.setVersion(version);
+    this.visible = []; // { log: 完整日志下标, start, end: 行的字节区间 }
+    this.count = 0;
+    this.interrupted = false;
+    this.terminated = true;
+    this.usage = null;
+  }
+
+  setVersion(version) {
+    this.version = version;
+    // FAT32 的修改时间以两秒为一档。同档中的等长外部改写可能保留整份 stat，
+    // 因此这一档结束后重扫一次，再将索引视作稳定。
+    const mtime = version?.mtimeMs;
+    const now = Date.now();
+    this.recheckAfter = mtime % 2000 === 0 && mtime <= now && now < mtime + 2000 ? mtime + 2000 : 0;
+  }
+
+  matches(version) {
+    return sameLogVersion(this.version, version) && (!this.recheckAfter || Date.now() < this.recheckAfter);
+  }
+
+  beforeLog(at) {
+    let left = 0;
+    let right = this.visible.length;
+    while (left < right) {
+      const middle = Math.floor((left + right) / 2);
+      if (this.visible[middle].log < at) left = middle + 1;
+      else right = middle;
+    }
+    return left;
+  }
+
+  add(event, start, end) {
+    const log = this.count++;
+    if (event.type === "rewind" && Number.isInteger(event.atIndex)) {
+      this.visible.length = this.beforeLog(event.atIndex + 1);
+    }
+    if (LOG_TYPES.has(event.type)) this.visible.push({ log, start, end });
+    if (event.type === "user") this.interrupted = true;
+    else if (event.type === "done" || event.type === "error") this.interrupted = false;
+    if (CONTEXT_TYPES.has(event.type)) this.usage = null;
+  }
+
+  static scan(fd, version, measure) {
+    const index = new SessionIndex(version);
+    const events = measure ? [] : null;
+    index.terminated = scanLines(fd, version.size, (buffer, start, end) => {
+      const line = buffer.toString("utf8");
+      if (!line.trim()) return;
+      const event = parseLogEvent(line);
+      index.add(event, start, end);
+      events?.push(event);
+    });
+    if (events) index.usage = historyUsage(buildHistory(events));
+    return { index, events };
+  }
+
+  readPage(fd, from, to, parsed) {
+    const spans = this.visible.slice(from, to);
+    if (parsed) return spans.map(({ log }) => ({ ...parsed[log], _log: log }));
+    const events = [];
+    for (let cursor = 0; cursor < spans.length;) {
+      const start = spans[cursor].start;
+      let end = spans[cursor].end;
+      let limit = cursor + 1;
+      while (limit < spans.length && spans[limit].start - end <= MERGE_GAP && spans[limit].end - start <= READ_BLOCK) {
+        end = spans[limit++].end;
+      }
+      const buffer = Buffer.allocUnsafe(end - start);
+      fill(fd, buffer, start, buffer.length);
+      while (cursor < limit) {
+        const span = spans[cursor++];
+        const line = buffer.toString("utf8", span.start - start, span.end - start);
+        events.push({ ...parseLogEvent(line), _log: span.log });
+      }
+    }
+    return events;
+  }
+}

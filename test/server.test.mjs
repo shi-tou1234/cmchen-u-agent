@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { REPO, makeHome, mockUpstream, tmpDir, sse } from "./helpers.mjs";
 
 const PORT = 3817 + Math.floor(Math.random() * 500);
@@ -90,6 +91,36 @@ async function chat(body) {
     }
   }
   return { status: res.status, events, json: text };
+}
+
+async function openActivity(t) {
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const res = await jfetch("/api/activity", { signal: AbortSignal.any([controller.signal, t.signal]) });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type"), /text\/event-stream/);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return {
+    disconnect: () => controller.abort(),
+    async next(match = () => true) {
+      for (;;) {
+        const boundary = buffer.indexOf("\n\n");
+        if (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          if (!frame.startsWith("data:")) continue;
+          const value = JSON.parse(frame.slice(5));
+          if (match(value)) return value;
+        } else {
+          const { done, value } = await reader.read();
+          if (done) return null;
+          buffer += decoder.decode(value, { stream: true });
+        }
+      }
+    },
+  };
 }
 
 test.before(async () => {
@@ -583,11 +614,16 @@ test("评审：便携草稿——存得回、发完清得掉", async () => {
   assert.ok(!fs.readFileSync(path.join(HOME, "data", "drafts.json"), "utf8").includes("草稿一行"), "清掉的草稿不许留在盘上");
 });
 
-test("评审：立即锁定——旧令牌作废、重新解锁可用", async () => {
+test("评审：立即锁定——旧令牌作废、状态流关闭、重新解锁可用", { timeout: 8000 }, async (t) => {
+  const feed = await openActivity(t);
+  assert.equal((await feed.next()).type, "snapshot");
   const r = await jjson("/api/lock-now", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   assert.equal(r.status, 200);
+  assert.deepEqual(await feed.next(), { type: "locked" });
+  assert.equal(await feed.next(), null);
   const stale = await jjson("/api/settings");
   assert.equal(stale.status, 401, "旧令牌应已作废");
+  assert.equal((await jjson("/api/activity")).status, 401);
   // 密码此刻是验收L改过的 new-pw-5678（套件约定，改后不还原）
   const un = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "new-pw-5678" }) });
   const tok = /ua_tok=[a-f0-9]{64}/.exec(un.res.headers.get("set-cookie") || "");
@@ -1954,7 +1990,9 @@ test("v9.3 新增：完成标准——存得住、进系统提示、没达成会
 });
 
 /* ===== v0.9.3：后台任务 ===== */
-test("v9.3 新增：后台任务——起得来、看得到输出、停得掉、退出时不留孤儿", async () => {
+test("v9.3 新增：后台任务——起得来、推送状态、看得到输出、停得掉", { timeout: 10000 }, async (t) => {
+  const feed = await openActivity(t);
+  assert.equal((await feed.next()).type, "snapshot");
   const sid = "s-bg";
   // 起一个能跑一会儿的后台任务（Mock 剧本让 agent 自己调 shell_bg）
   const script = [{ tool: "shell_bg", args: { command: "echo 后台开始 & timeout /t 30 /nobreak >nul & echo 后台结束" } }, { say: "已经放后台了" }];
@@ -1962,6 +2000,9 @@ test("v9.3 新增：后台任务——起得来、看得到输出、停得掉、
   const tr = r.events.find((e) => e.type === "tool_result" && e.name === "shell_bg");
   assert.ok(tr && tr.ok, "shell_bg 要跑通：" + JSON.stringify(r.events.filter((e) => e.type === "tool_result").map((e) => e.text)));
   const id = /job-[a-z0-9-]+/.exec(tr.text)[0];
+  const status = await feed.next((event) => event.type === "jobs" && event.jobs.some((job) => job.id === id));
+  assert.equal(status.jobs.find((job) => job.id === id).status, "running");
+  assert.ok(!("bytes" in status.jobs.find((job) => job.id === id)), "状态推送不需要扫描日志大小");
 
   const list = await jjson("/api/jobs");
   assert.equal(list.status, 200);
@@ -1983,6 +2024,8 @@ test("v9.3 新增：后台任务——起得来、看得到输出、停得掉、
   const after = await jjson("/api/jobs");
   const j2 = after.json.jobs.find((j) => j.id === id);
   assert.notEqual(j2.status, "running", "停过之后不应还在 running");
+  const closed = await feed.next((event) => event.type === "jobs" && event.jobs.some((job) => job.id === id && job.status === "exited"));
+  assert.ok(closed);
 
   // agent 也能自己看一眼（shell_jobs）
   const look = "MOCKSCRIPT:" + JSON.stringify([{ tool: "shell_jobs", args: {} }, { say: "看过了" }]);
@@ -2295,4 +2338,67 @@ test("v1.2.1 删正在跑的会话：先停这一轮、等收尾，然后真删�
   let evCount = 0;
   for (let i = 0; i < 500; i++) { const { done } = await rd.read(); if (done) break; evCount++; }
   assert.ok(evCount >= 0, "流正常结束");
+});
+
+test("停止 /goal 判定会取消上游，记录中止并结束这一轮", { timeout: 8000 }, async (t) => {
+  const judging = Promise.withResolvers();
+  const judgeClosed = Promise.withResolvers();
+  const up = await mockUpstream((_req, res) => {
+    const request = up.requests.at(-1);
+    if (request.body.messages.some((m) => typeof m.content === "string" && m.content.startsWith("判断下面这个任务"))) {
+      res.once("close", () => judgeClosed.resolve());
+      judging.resolve();
+      return;
+    }
+    sse(res, [{ choices: [{ delta: { content: "工作已处理" }, finish_reason: "stop" }] }]);
+  });
+  t.after(() => { up.server.closeAllConnections(); up.close(); });
+  await postSettings({
+    providers: [...EXAMPLE_PROVIDERS, { name: "GoalWait", protocol: "openai-chat", baseURL: up.url, model: "m", secret: "k" }],
+    assist: "GoalWait",
+    autoCompactAt: 0,
+  });
+  const sessionId = "s-goal-stop";
+  fs.writeFileSync(path.join(HOME, "data", "sessions", sessionId + ".jsonl"), JSON.stringify({ type: "goal", text: "验收结果" }) + "\n");
+  const reply = chat({ sessionId, provider: "GoalWait", message: { text: "处理这项任务" } });
+  await judging.promise;
+  const { json: { runId } } = await jjson("/api/run-status?sessionId=" + sessionId);
+  assert.ok(runId);
+  const postAbort = (id) => jjson("/api/abort", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, runId: id }) });
+  assert.equal((await postAbort("stale")).json.ok, false);
+  assert.equal((await postAbort(runId)).json.ok, true);
+  await judgeClosed.promise;
+  const { events } = await reply;
+  assert.equal(events.some((e) => e.type === "goal_check"), false);
+  assert.equal(events.find((e) => e.type === "done")?.aborted, true);
+  assert.equal(events.filter((e) => e.type === "stream_end").length, 1);
+  assert.equal((await jjson("/api/run-status?sessionId=" + sessionId)).json.running, false);
+});
+
+// 此用例关闭共享服务器，放在套件最后。
+test("收工取消进行中的请求，送出终态后服务自然退出", { timeout: 10000 }, async (t) => {
+  const requested = Promise.withResolvers();
+  const up = await mockUpstream((_req, res) => { requested.resolve(); res.on("error", () => {}); });
+  t.after(() => { up.server.closeAllConnections(); up.close(); });
+  await postSettings({ providers: [...EXAMPLE_PROVIDERS, { name: "ShutdownWait", protocol: "openai-chat", baseURL: up.url, model: "m", secret: "k" }], assist: "", autoCompactAt: 0 });
+  const sessionId = "s-shutdown-wait";
+  const initial = await openActivity(t);
+  assert.deepEqual((await initial.next()).runs, []);
+  const reply = chat({ sessionId, provider: "ShutdownWait", message: { text: "等待响应" } });
+  await requested.promise;
+  const start = await initial.next((event) => event.type === "runs");
+  assert.equal(start.runs[0].sessionId, sessionId);
+  initial.disconnect();
+  const reconnected = await openActivity(t);
+  assert.deepEqual((await reconnected.next()).runs, start.runs);
+  const exited = once(child, "exit");
+  const result = await jjson("/api/shutdown", { method: "POST" });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.json, { ok: true, stopped: 1 });
+  assert.deepEqual((await reconnected.next()).runs, []);
+  assert.equal((await reconnected.next()).type, "shutdown");
+  assert.equal(await reconnected.next(), null);
+  assert.equal((await reply).events.find((e) => e.type === "done")?.aborted, true);
+  assert.deepEqual(await exited, [0, null]);
+  await assert.rejects(() => jfetch("/api/health"));
 });

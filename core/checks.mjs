@@ -9,7 +9,7 @@ export const CHECK_TIMEOUT = Number(process.env.UA_CHECK_TIMEOUT_MS) || 60000;
 export const CHECKS_MAX_FIX = 2; // 每个用户轮次最多自动修复两次，防跑飞
 
 /** cfg: { test, lint } → 依次跑配置了的命令 */
-export async function runChecks(cfg, workspace, only = "") {
+export async function runChecks(cfg, workspace, only = "", signal) {
   const list = [
     { name: "test", command: cfg?.test || "" },
     { name: "lint", command: cfg?.lint || "" },
@@ -19,6 +19,7 @@ export async function runChecks(cfg, workspace, only = "") {
   }
   const results = [];
   for (const c of list) {
+    signal?.throwIfAborted();
     try {
       assertCommandAllowed(c.command); // 检查命令也经 cmd.exe 跑：黑名单是同一个护栏（审查 #9 实测原先三条路径全绕开）
     } catch (e) {
@@ -32,7 +33,9 @@ export async function runChecks(cfg, workspace, only = "") {
       cwd: workspace,
       timeoutMs: CHECK_TIMEOUT,
       maxOut: 40000,
+      signal,
     });
+    signal?.throwIfAborted();
     results.push({
       name: c.name,
       command: c.command,

@@ -47,16 +47,16 @@ function cookieOf(req) {
   return m ? m[1] : null;
 }
 // 滑动续期：在用就一直有效，放着 12 小时没动就作废（顺手把过期项删掉）
-function unlocked(req) {
+function unlocked(req, touch = true) {
   const tok = cookieOf(req);
   if (!tok) return false;
   const last = sessionTokens.get(tok);
   if (!last) return false;
-  if (Date.now() - last > TOKEN_TTL_MS) {
+  if (Date.now() - last >= TOKEN_TTL_MS) {
     sessionTokens.delete(tok);
     return false;
   }
-  sessionTokens.set(tok, Date.now());
+  if (touch) sessionTokens.set(tok, Date.now());
   if (sessionTokens.size > 64) {
     // 防「只增不减」（审查 #17）：量大了就把过期的清掉（解锁路径本来也会清一次）
     for (const [t, at] of sessionTokens) if (Date.now() - at > TOKEN_TTL_MS) sessionTokens.delete(t);

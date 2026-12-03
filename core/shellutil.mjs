@@ -31,7 +31,20 @@ export async function runCommand(opts) {
     delete r.spawnErrorCode;
     if (!retryable || attempt >= SPAWN_ATTEMPTS - 1) return r;
     await new Promise((res) => setTimeout(res, 150 * (attempt + 1))); // 150ms / 300ms 退避
+    if (opts.signal?.aborted) return { ...r, aborted: true };
   }
+}
+
+export function terminateProcessTree(child) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore", windowsHide: true });
+      killer.on("error", () => child.kill());
+      return;
+    } catch {}
+  }
+  child.kill();
 }
 
 function spawnOnce({ command, args = [], cwd, timeoutMs = 30000, maxOut = 200000, env = {}, signal }) {
@@ -58,18 +71,13 @@ function spawnOnce({ command, args = [], cwd, timeoutMs = 30000, maxOut = 200000
     let timedOut = false;
     let aborted = false;
     let settled = false;
-    // Windows 上杀 cmd 必须连子进程树一起杀（/T），不然孙进程照跑（评审 #7 的坑源）
-    const killTree = () => {
-      if (!child.pid) return;
-      try { spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], { windowsHide: true }); } catch {}
-    };
     const timer = setTimeout(() => {
       timedOut = true;
-      killTree();
+      terminateProcessTree(child);
     }, timeoutMs);
     const onAbort = () => {
       aborted = true;
-      killTree();
+      terminateProcessTree(child);
     };
     if (signal) {
       if (signal.aborted) onAbort();

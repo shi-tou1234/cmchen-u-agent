@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { assertCommandAllowed } from "./blacklist.mjs";
+import { terminateProcessTree } from "./shellutil.mjs";
+import { activityChanges } from "./activity.mjs";
 
 const jobs = new Map(); // id → {id, command, cwd, pid, startedAt, status, code, endedAt, logFile}
 let seq = 0;
@@ -14,7 +16,7 @@ export function startJob({ command, cwd, logDir, max = 20 }) {
   assertCommandAllowed(command); // 黑名单是全局护栏：不管从哪条路进后台都得先过（v9.12 前这条漏了）
   if (jobs.size >= max) {
     // 配额只该卡「还在的」任务：早先从不清理，累计 20 个之后永久堵死，提示还让人去停（停了也不减）
-    for (const [id, j] of jobs) if (j.status !== "running") jobs.delete(id);
+    for (const [id, j] of jobs) if (!j.child) jobs.delete(id);
   }
   if (jobs.size >= max) throw new Error(`后台任务太多（上限 ${max} 个），先停掉几个再开`);
   const running = [...jobs.values()].filter((j) => j.status === "running").length;
@@ -36,6 +38,8 @@ export function startJob({ command, cwd, logDir, max = 20 }) {
     command: String(command).slice(0, 300),
     cwd,
     pid: child.pid,
+    child,
+    closed: new Promise((resolve) => child.once("close", resolve)),
     startedAt: Date.now(),
     status: "running",
     code: null,
@@ -57,12 +61,15 @@ export function startJob({ command, cwd, logDir, max = 20 }) {
     job.code = code;
     job.endedAt = Date.now();
     try { fs.appendFileSync(logFile, `\n=== u-agent: exited code=${code} in ${((job.endedAt - job.startedAt) / 1000).toFixed(1)}s ===\n`); } catch {}
+    job.child = null;
+    activityChanges.emit("change", "jobs");
   });
   try { fs.closeSync(fd); } catch {}
+  activityChanges.emit("change", "jobs");
   return job;
 }
 
-export function listJobs() {
+export function listJobs({ includeBytes = true } = {}) {
   const out = [...jobs.values()].sort((a, b) => b.startedAt - a.startedAt);
   return out.map((j) => ({
     id: j.id,
@@ -71,7 +78,7 @@ export function listJobs() {
     status: j.status,
     code: j.code,
     ms: (j.endedAt || Date.now()) - j.startedAt,
-    bytes: (() => { try { return fs.statSync(j.logFile).size; } catch { return 0; } })(),
+    ...(includeBytes ? { bytes: (() => { try { return fs.statSync(j.logFile).size; } catch { return 0; } })() } : {}),
   }));
 }
 
@@ -83,13 +90,10 @@ export function stopJob(id) {
   const j = getJob(id);
   if (!j) return { ok: false, error: "没有这个后台任务" };
   if (j.status !== "running") return { ok: false, error: "它已经结束了" };
-  try {
-    spawn("taskkill", ["/F", "/T", "/PID", String(j.pid)], { windowsHide: true });
-  } catch {}
-  j.status = "exited";
-  j.code = -1;
-  j.endedAt = Date.now();
+  terminateProcessTree(j.child);
+  j.status = "stopping";
   try { fs.appendFileSync(j.logFile, "\n=== u-agent: stopped ===\n"); } catch {}
+  activityChanges.emit("change", "jobs");
   return { ok: true };
 }
 
@@ -117,14 +121,12 @@ export function jobLog(id, tailBytes = 8000) {
 }
 
 export function runningCount() {
-  return [...jobs.values()].filter((j) => j.status === "running").length;
+  return [...jobs.values()].filter((j) => j.child).length;
 }
 
 // 服务退出时把还在跑的任务一起带走（免得关掉窗口后留一堆孤儿进程）
 export function killAllJobs() {
-  for (const j of jobs.values()) {
-    if (j.status === "running") {
-      try { spawn("taskkill", ["/F", "/T", "/PID", String(j.pid)], { windowsHide: true }); } catch {}
-    }
-  }
+  const active = [...jobs.values()].filter((j) => j.child);
+  for (const j of active) terminateProcessTree(j.child);
+  return Promise.all(active.map((j) => j.closed));
 }

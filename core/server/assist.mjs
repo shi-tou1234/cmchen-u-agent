@@ -1,6 +1,7 @@
 // 轻量杂活：挑便宜通道 / 起标题 / 完成标准判定
 // （2026-10-15 从 server.mjs 拆出；一个功能一个文件）
 import { streamChat, normalizeBase } from "../providers.mjs";
+import { activityChanges } from "../activity.mjs";
 import { rewindRanges, isDropped } from "../context.mjs";
 import { VERSION, sessions } from "./runtime.mjs";
 import { findProvider } from "./state.mjs";
@@ -13,12 +14,15 @@ function pickAssist(st, fallback) {
   return null;
 }
 
-async function askOnce(provider, prompt, timeoutMs = 30000) {
+async function askOnce(provider, prompt, timeoutMs = 30000, signal) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let out = "";
-  for await (const ev of streamChat(provider, [{ role: "user", text: prompt }], [], AbortSignal.timeout(timeoutMs))) {
+  for await (const ev of streamChat(provider, [{ role: "user", text: prompt }], [], requestSignal)) {
     if (ev.type === "text") out += ev.delta;
     else if (ev.type === "error") throw new Error(ev.message);
   }
+  requestSignal.throwIfAborted();
   return out.trim();
 }
 
@@ -35,7 +39,7 @@ function lastGoal(sessionId) {
   return "";
 }
 
-async function judgeGoal(provider, st, goal, lastReply, changedRels) {
+async function judgeGoal(provider, st, goal, lastReply, changedRels, signal) {
   const p = pickAssist(st, provider);
   if (!p || !goal) return null; // 没有便宜通道就不判（离线演示不该给自己打分）
   const out = await askOnce(
@@ -49,7 +53,8 @@ async function judgeGoal(provider, st, goal, lastReply, changedRels) {
       "判定要求：光说「已完成」不算，要能从回复或改动里看出实据（命令输出、测试结果、文件内容）；标准里要求跑测试/命令而回复中没有实际输出时，判未达成。",
       "只输出两行：第一行「达成」或「未达成」；第二行一句话理由。",
     ].join("\n"),
-    25000
+    25000,
+    signal
   );
   const t = String(out || "").trim();
   const first = t.split("\n")[0] || "";
@@ -81,6 +86,10 @@ const TITLE_PROMPT = (userText, reply) =>
 
 // 一轮跑完后台起标题：不阻塞这轮回复，好了之后前端下次刷新会话列表就能看到
 const titleTried = new Set();
+const titleRequests = new Set();
+function cancelAutoTitles() {
+  for (const controller of titleRequests) controller.abort();
+}
 async function autoTitle(sessionId, userText, reply, provider, st) {
   if (!/^s-/.test(sessionId) || !userText) return null;
   if (titleTried.has(sessionId)) return null; // 每个会话只试一次，失败也不反复烧钱
@@ -88,8 +97,10 @@ async function autoTitle(sessionId, userText, reply, provider, st) {
   const p = pickAssist(st, provider);
   if (!p) return null; // 离线演示没有可用模型，不起标题
   titleTried.add(sessionId);
+  const controller = new AbortController();
+  titleRequests.add(controller);
   try {
-    const t = cleanTitle(await askOnce({ ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, TITLE_PROMPT(userText, reply), 25000));
+    const t = cleanTitle(await askOnce({ ...p, baseURL: normalizeBase(p.baseURL), sessionId, userAgent: `u-agent/${VERSION}` }, TITLE_PROMPT(userText, reply), 25000, controller.signal));
     if (!t) {
       titleTried.delete(sessionId);
       return null;
@@ -98,13 +109,16 @@ async function autoTitle(sessionId, userText, reply, provider, st) {
     if (!titles[sessionId]) {
       titles[sessionId] = t;
       saveTitles(titles);
+      activityChanges.emit("change", "sessions");
     }
     return t;
   } catch {
     titleTried.delete(sessionId);
     return null;
+  } finally {
+    titleRequests.delete(controller);
   }
 }
 
 
-export { GOAL_MAX_JUDGE, TITLE_PROMPT, askOnce, autoTitle, cleanTitle, isReadyProvider, judgeGoal, lastGoal, pickAssist, titleTried };
+export { GOAL_MAX_JUDGE, TITLE_PROMPT, askOnce, autoTitle, cancelAutoTitles, cleanTitle, isReadyProvider, judgeGoal, lastGoal, pickAssist, titleTried };

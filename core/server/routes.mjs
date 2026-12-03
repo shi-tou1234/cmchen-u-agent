@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { streamChat, normalizeBase, buildHeaders, describeFetchError } from "../providers.mjs";
-import { buildHistory, budgetOf, wasTurnInterrupted } from "../context.mjs";
+import { buildHistory, budgetOf } from "../context.mjs";
 import { resolveInside } from "../sandbox.mjs";
 import { loadCommands, loadSkills, expandCommand } from "../skills.mjs";
 import { PERSONA_PRESETS, VOICE_LENGTHS, VOICE_STYLES, VOICE_LANGS, normalizeVoice } from "../persona.mjs";
@@ -18,10 +18,11 @@ import { contextInfoOf, findProvider, invalidateState, limitsOf, loadState, save
 import { FREE_PATHS, TOKEN_TTL_MS, cooldownLeft, lockFail, lockHash, lockVerify, maskState, noteFail, sessionTokens, unlocked } from "./auth.mjs";
 import { dropPermPrefix, finishedRuns, running, savePermPrefix, savedPrefixes, sessionCmdAllow } from "./perm.mjs";
 import { MEMORY, PERSONA, listWorkspaceFiles, loadTitles, readMemory, readPersona, saveTitles } from "./workspace.mjs";
-import { LOG_TYPES, SEC_HEADERS, readBody, sendJson, sse, sseHead } from "./reply.mjs";
-import { askOnce, lastGoal, pickAssist } from "./assist.mjs";
+import { SEC_HEADERS, readBody, sendJson, sse, sseHead } from "./reply.mjs";
+import { askOnce, cancelAutoTitles, lastGoal, pickAssist } from "./assist.mjs";
 import { compactSession, keepTokensOf, keepUserBudgetOf } from "./compact.mjs";
 import { handleChat } from "./chat.mjs";
+import { closeActivity, runningSnapshot, subscribeActivity } from "./activity.mjs";
 
 // 已存的真实钥匙只跟随「同一通道（稳定 id）+ 同地址」。
 // SEC-002：/api/test-provider 与 /api/list-models 原先只按 name 取 secret，请求体把 baseURL
@@ -37,26 +38,6 @@ function boundSecretOf(cur, p, base) {
 }
 const KEY_MOVED = "服务地址改过了，请重新填一次钥匙（已保存的钥匙只会发往原来保存的地址）";
 
-// 可见事件统一在此算好（评审复核3#1）：回退区间（atIndex/marker 都是完整日志下标）跨页也要生效——
-// 在服务端按整份日志算好可见性，前端每一页拿到的就是「确实该显示」的事件，
-// 补载旧页不会再把跨页回退掉的消息重新显示出来。
-function visibleOf(all) {
-  const hidden = new Set();
-  for (let i = 0; i < all.length; i++) {
-    const e = all[i];
-    if (e.type === "rewind" && Number.isInteger(e.atIndex)) {
-      for (let j = e.atIndex + 1; j < i; j++) hidden.add(j);
-    }
-  }
-  const visible = [];
-  for (let i = 0; i < all.length; i++) {
-    if (hidden.has(i)) continue;
-    const e = all[i];
-    if (LOG_TYPES.has(e.type) || e.type === "user") visible.push({ ...e, _log: i });
-  }
-  return visible;
-}
-
 // 应用实例 id（评审：便携草稿按「实例 + 会话」隔离）。一只 U 盘一个实例，存 data/instance.json
 let INSTANCE_ID = "";
 function instanceId() {
@@ -70,7 +51,7 @@ function instanceId() {
 }
 const instanceKey = (sid) => `${instanceId()}:${sid}`;
 
-export async function handleRequest(req, res) {
+export async function handleRequest(req, res, lifecycle) {
   for (const [k, v] of Object.entries(SEC_HEADERS)) res.setHeader(k, v);
   const u = new URL(req.url, "http://127.0.0.1");
   try {
@@ -91,10 +72,15 @@ export async function handleRequest(req, res) {
         return sendJson(res, 403, { error: "来源不被接受：只允许本机页面调用（跨站请求一律拒绝）" });
       }
     }
+    if (lifecycle.draining && u.pathname !== "/api/health") {
+      return sendJson(res, 503, { error: "服务正在收工，请稍候" });
+    }
     // 密码锁：白名单之外的功能接口必须先解锁
-    if (u.pathname.startsWith("/api/") && !FREE_PATHS.has(u.pathname) && !unlocked(req)) {
+    const activity = req.method === "GET" && u.pathname === "/api/activity";
+    if (u.pathname.startsWith("/api/") && !FREE_PATHS.has(u.pathname) && !unlocked(req, !activity)) {
       return sendJson(res, 401, { error: "请先输入密码解锁", locked: true });
     }
+    if (activity) return subscribeActivity(req, res);
     if (req.method === "GET" && u.pathname === "/api/lock-status") {
       const info = readJson(LOCK, null);
       return sendJson(res, 200, {
@@ -182,6 +168,7 @@ export async function handleRequest(req, res) {
       invalidateState();
       // 改密即失效所有旧会话令牌：否则改密前发出去的 cookie 还能继续用（SEC-006）
       sessionTokens.clear();
+      closeActivity("locked");
       return sendJson(res, 200, { ok: true });
     }
     if (req.method === "GET" && u.pathname === "/api/health") {
@@ -190,18 +177,34 @@ export async function handleRequest(req, res) {
     // 立即锁定（评审：收工入口）：作废全部会话令牌，网页下一次请求就会回到锁屏
     if (req.method === "POST" && u.pathname === "/api/lock-now") {
       sessionTokens.clear();
+      closeActivity("locked");
       return sendJson(res, 200, { ok: true });
     }
-    // 停止服务并准备拔盘（评审：收工入口）：先叫停对话轮并等它们收尾（≤3 秒，别把正在写盘
-    // 的任务硬掐在半路），再停后台命令与 MCP，回完这一句才退出进程
     if (req.method === "POST" && u.pathname === "/api/shutdown") {
-      for (const [, r] of running) { try { r.abort.abort(); } catch {} }
-      const t0 = Date.now();
-      while (running.size && Date.now() - t0 < 3000) await new Promise((r) => setTimeout(r, 100));
-      try { killAllJobs(); } catch {}
-      try { mcpHub.stop(); } catch {}
-      setTimeout(() => process.exit(0), 250); // 给 res 一点时间落完
-      return sendJson(res, 200, { ok: true, stopped: running.size });
+      lifecycle.draining = true;
+      const stopped = running.size;
+      for (const run of running.values()) run.abort.abort();
+      cancelAutoTitles();
+      const stopWorkers = () => Promise.all([killAllJobs(), mcpHub.stop()]);
+      const initialStop = stopWorkers();
+      let workersClosed = false;
+      const deadline = Date.now() + 5000;
+      let finalStop;
+      while (!workersClosed && Date.now() < deadline) {
+        if (!running.size && !lifecycle.hasOtherRequests(req) && !finalStop) {
+          // 已接收的配置请求可能在第一次停止后才启动 MCP。
+          finalStop = Promise.all([initialStop, stopWorkers()]).then(() => { workersClosed = true; }).catch(() => {});
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (!workersClosed) {
+        lifecycle.draining = false;
+        return sendJson(res, 409, { error: "仍有任务正在收尾。请稍等，再点一次收工。" });
+      }
+      closeActivity("shutdown");
+      res.setHeader("connection", "close");
+      res.once("finish", lifecycle.close);
+      return sendJson(res, 200, { ok: true, stopped });
     }
     // 工作区还活着吗（评审：便携迁移）：换电脑/换盘符后启动时给出明确的重新选择入口
     if (req.method === "GET" && u.pathname === "/api/workspace-status") {
@@ -236,12 +239,13 @@ export async function handleRequest(req, res) {
       const run = running.get(b.sessionId);
       // 停止要对应到 runId（评审 #5）：页面刷新后重接的停止按钮拿的是当前 runId，
       // 拿旧 runId 来停（竞态）就当没点过，别把新一轮误杀
-      if (run && (!b.runId || run.runId === b.runId)) run.abort.abort();
-      return sendJson(res, 200, { ok: !!run });
+      const matches = !!run && (!b.runId || run.runId === b.runId);
+      if (matches) run.abort.abort();
+      return sendJson(res, 200, { ok: matches });
     }
     // 在跑的任务清单（评审 #5）：侧栏「运行中」标记 + 刷新后恢复靠它
     if (req.method === "GET" && u.pathname === "/api/runs") {
-      return sendJson(res, 200, { runs: [...running.entries()].map(([sessionId, r]) => ({ sessionId, runId: r.runId, mode: r.mode, startedAt: r.startedAt })) });
+      return sendJson(res, 200, { runs: runningSnapshot() });
     }
     if (req.method === "GET" && u.pathname === "/api/run-status") {
       const sessionId = u.searchParams.get("sessionId") || "";
@@ -717,7 +721,7 @@ export async function handleRequest(req, res) {
         }
       }
       sessions.append(sid, { type: "rewind", atIndex: at, dropped, ...(files ? { files: (files.reverted || []).length } : {}) });
-      const budget = budgetOf(buildHistory(sessions.read(sid)), limitsOf(findProvider(st, b.provider || st.active) || st.providers[0]));
+      const budget = sessions.budget(sid, limitsOf(findProvider(st, b.provider || st.active) || st.providers[0]));
       return sendJson(res, 200, { ok: true, atIndex: at, dropped, files, budget });
     }
     // 会话分叉：从某条消息处复制出一份新会话（原会话不动）
@@ -844,7 +848,7 @@ export async function handleRequest(req, res) {
         }
       }
       try {
-        fs.rmSync(sessions.fileOf(id), { force: true });
+        sessions.remove(id);
       } catch {
         return sendJson(res, 404, { error: "会话不存在" });
       }
@@ -860,36 +864,18 @@ export async function handleRequest(req, res) {
       const id = u.searchParams.get("id") || "";
       const st = loadState();
       const forProv = findProvider(st, u.searchParams.get("provider") || st.active) || st.providers[0];
-      const limits = limitsOf(forProv);
-      let events = [];
-      let budget = { chars: 0, tokens: 0, over: false };
       try {
-        const all = sessions.read(id);
-        // 评审复核#1 + 复核3#1：_log = 完整日志下标；回退可见性在 visibleOf 里按整份日志统一算好，
-        // 每一页（含向上补载的旧页）拿到的都是「确实该显示」的事件，跨页回退不会再复活
-        const visible = visibleOf(all);
-        // 评审复核2#3：会话正在跑时，把「正在跑的这一轮」（startLog 之后的全部）从历史快照里
-        // 裁掉——重接会从 0 完整回放这一轮，历史与回放各渲染一遍才不打架不漏事件。
-        // 例外：tail=all 是导出用的，要「请求时已落盘的全部事件」，不裁（评审复核3#4）
+        // 运行中的轮次由重接流单独回放。导出仍含当前轮已落盘的记录。
         const tailRaw = u.searchParams.get("tail");
         const isExportAll = tailRaw === "all";
         const run = running.get(id);
-        const startLog = !isExportAll && Number.isInteger(run?.startLog) ? run.startLog : null;
-        const shown = startLog === null ? visible : visible.filter((e) => e._log < startLog);
-        // 评审 #4：长会话先给最近一段（默认 300 条可见事件），更早的走 /api/session-page 向上补——
-        // 500 轮的会话整篇回放要 6 秒 + 1.5 万个 DOM 节点，首屏不该陪葬。tail=all 给导出用
-        const tail = isExportAll ? Infinity : Math.min(2000, Math.max(20, Number(tailRaw) || 300));
-        const start = tail === Infinity ? 0 : Math.max(0, shown.length - tail);
-        events = shown.slice(start);
-        // 切回旧会话时，用量条要立刻反映这个会话已有的体量
-        budget = budgetOf(buildHistory(all), limits);
-        const total = shown.length;
-        // 评审 #5：上一轮没正常收尾（服务重启/断流）要在界面上明说，别让人对着半截现场发懵
+        const beforeLog = !isExportAll && Number.isInteger(run?.startLog) ? run.startLog : Infinity;
+        const limit = isExportAll ? Infinity : Math.min(2000, Math.max(20, Number(tailRaw) || 300));
+        const { events, budget, total, from, interrupted } = sessions.page(id, { limit, beforeLog, budgetOptions: limitsOf(forProv) });
         return sendJson(res, 200, {
           id, events, budget, context: contextInfoOf(forProv),
-          total, more: total > events.length,
-          interrupted: wasTurnInterrupted(all),
-          ...(startLog === null ? {} : { runningTurn: true, runFrom: shown.length, runId: run.runId }),
+          total, more: from > 0, interrupted,
+          ...(beforeLog === Infinity ? {} : { runningTurn: true, runFrom: total, runId: run.runId }),
         });
       } catch {
         return sendJson(res, 404, { error: "会话不存在" });
@@ -901,14 +887,10 @@ export async function handleRequest(req, res) {
       try { sessions.fileOf(id); } catch { return sendJson(res, 400, { error: "非法会话 id" }); }
       const before = Math.max(0, Number(u.searchParams.get("before")) || 0);
       const limit = Math.min(1000, Math.max(20, Number(u.searchParams.get("limit")) || 300));
-      const all = sessions.read(id);
-      // 与 /api/session 同一套可见性 + 裁剪：跨页回退不掉消息，正在跑的轮次不掺进分页空间
-      const visible = visibleOf(all);
       const run = running.get(id);
-      const startLog = Number.isInteger(run?.startLog) ? run.startLog : null;
-      const shown = startLog === null ? visible : visible.filter((e) => e._log < startLog);
-      const from = Math.max(0, Math.min(before, shown.length) - limit);
-      return sendJson(res, 200, { events: shown.slice(from, Math.min(before, shown.length)), from, more: from > 0 });
+      const beforeLog = Number.isInteger(run?.startLog) ? run.startLog : Infinity;
+      const { events, from } = sessions.page(id, { before, limit, beforeLog });
+      return sendJson(res, 200, { events, from, more: from > 0 });
     }
     if (req.method === "GET") {
       let p = u.pathname === "/" ? "/index.html" : u.pathname;

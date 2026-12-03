@@ -1,5 +1,6 @@
 // 启动、密码锁、会话侧栏、主题与全局快捷键
 import { api, net } from "./api.js";
+import { createActivityFeed } from "./activity.js";
 import { S } from "./state.js";
 import { $, $$, askConfirm, el, esc, icon, toast, relTime } from "./ui.js";
 import { initTheme } from "./theme.js";
@@ -15,23 +16,44 @@ let sessSelect = null; // 批量管理模式：null = 关闭；Set = 已勾选�
 let sessVisible = []; // 当前列表里渲染出来的（搜索过滤后的）会话
 let overlayMo = null; // 弹层 hidden 观察器（拿住引用，别让它在后台被回收）
 
+let listSeq = 0;
 async function refreshSessions() {
-  try { allSessions = await api.sessions(); } catch { return; }
+  if (!S.ready) return;
+  const seq = ++listSeq;
+  try {
+    const sessions = await api.sessions();
+    if (!S.ready || seq !== listSeq) return;
+    allSessions = sessions;
+  } catch { return; }
   renderSessionList();
 }
 
 // 在跑的会话（评审 #5）：侧栏「运行中」小灯。4 秒一轮轻轮询，集合没变就不重绘列表
 const runningSids = new Set();
-let lastRunSig = "";
-async function pollRuns() {
-  let runs = [];
-  try { runs = (await api.runs()).runs || []; } catch { return; }
-  const sig = runs.map((r) => r.sessionId).sort().join(",");
-  if (sig === lastRunSig) return;
-  lastRunSig = sig;
+function applyRuns(runs) {
+  if (runningSids.size === runs.length && runs.every((run) => runningSids.has(run.sessionId))) return;
   runningSids.clear();
   for (const r of runs) runningSids.add(r.sessionId);
   renderSessionList();
+}
+
+const activity = createActivityFeed({
+  open: api.activity,
+  onLocked: () => net.onLocked?.(),
+  onEvent(event) {
+    if (event.type === "snapshot" || event.type === "runs") applyRuns(event.runs);
+    if (event.type === "snapshot" || event.type === "jobs") chat.applyJobs(event);
+    if (event.type === "snapshot" || event.type === "runs" || event.type === "sessions") refreshSessions();
+    if (event.type === "shutdown") {
+      S.ready = false;
+      applyRuns([]);
+      chat.applyJobs({ jobs: [], running: 0 });
+    }
+  },
+});
+
+function syncActivity() {
+  activity.setEnabled(S.ready && !document.hidden);
 }
 
 function renderSessionList() {
@@ -249,31 +271,32 @@ function deleteRow(node, id) {
 }
 
 let loadSeq = 0; // 快速连点切换会话：只认最后一次请求的结果，过期响应丢掉（审查 #24 串台）
-async function loadSession(id) {
-  // 评审 #5：运行中允许切会话——切走只掐本地显示（chat.detachRun），任务在服务端照跑，
-  // 切回来 loadSession 末尾会重接事件流；不再把人锁在当前会话里
-  chat.detachRun();
-  chat.flushDraft(); // 先落盘当前会话的草稿：下方 S.sessionId 一变，挂着的防抖定时器就会把内容写进新槽位（审查 一.5）
+async function loadSession(id, keepInput) {
   const mySeq = ++loadSeq;
   try {
     const j = await api.session(id, S.provider || S.active);
     if (mySeq !== loadSeq) return; // 已经又切到别的会话了，这份结果作废
+    chat.detachRun();
+    chat.flushDraft();
     S.sessionId = id;
     S.tokens = { input: 0, output: 0 };
     if (j.budget) S.budget = j.budget;
     if (j.context) S.context = j.context;
-  chat.renderHistory(j.events, j);
-  if (j.interrupted) chat.noteInterrupted(); // 评审 #5：上一轮没收尾要明说
-  chat.renderUsage();
-  chat.restoreDraft(); // 草稿按会话隔离：切过来先把自己那份填回去（v9.10）
-  chat.clearAttachments(); // 附件不跟会话跑：A 会话贴的图不许静默带进 B（审查 #18）
-  const hit = allSessions.find((s) => s.id === id);
+    chat.renderHistory(j.events, j);
+    if (j.interrupted) chat.noteInterrupted();
+    chat.renderUsage();
+    if (keepInput) chat.setInput(keepInput);
+    else chat.restoreDraft();
+    chat.clearAttachments();
+    const hit = allSessions.find((s) => s.id === id);
     setTitle(hit?.title || "新会话");
     refreshSessions();
     // 这一轮还在跑（比如刷新过页面、或刚才切走了）：接上事件流接着看；
     // 带上快照里的 runId——若恰好在快照后跑完，重接流程会重取完整历史补上（复核3#3）
-    chat.reattachIfNeeded(id, { expectRunId: j.runId });
-  } catch (e) { toast(e.message, "err"); }
+    chat.reattachIfNeeded(id, { expectRunId: j.runId, isCurrent: () => mySeq === loadSeq });
+  } catch (e) {
+    if (mySeq === loadSeq) toast(e.message, "err");
+  }
 }
 
 function setTitle(t) {
@@ -282,6 +305,7 @@ function setTitle(t) {
 }
 
 function newChat() {
+  ++loadSeq;
   chat.detachRun(); // 评审 #5：旧会话在跑也让它后台跑完，新会话随时可开
   chat.flushDraft(); // 同上：先把当前草稿落到它自己的槽位，再换新会话槽位
   S.sessionId = null;
@@ -302,12 +326,10 @@ function newChat() {
 /* ================= 启动 ================= */
 let booted = false;
 async function bootMain() {
-  refreshSessions();
-  pollRuns();
+  S.ready = true;
+  syncActivity();
   if (booted) return;
   booted = true;
-  S.ready = true;
-  setInterval(pollRuns, 4000); // 评审 #5：侧栏「运行中」小灯的轻轮询（集合没变不重绘）
 
   let info = null;
   try { info = await api.info(); } catch {}
@@ -338,6 +360,9 @@ async function bootMain() {
 }
 
 function bindGlobal() {
+  document.addEventListener("visibilitychange", syncActivity);
+  window.addEventListener("pagehide", () => activity.setEnabled(false));
+  window.addEventListener("pageshow", syncActivity);
   // 导航
   $("#newChat").onclick = newChat;
   $("#sessSearch").addEventListener("input", renderSessionList);
@@ -355,7 +380,7 @@ function bindGlobal() {
   $("#gearTop").onclick = () => openSettings();
   // 收工入口（评审）：立即锁定 / 停止服务准备拔盘
   $("#lockNowBtn").onclick = async () => {
-    chat.flushDraft(); // 锁之前把手里的草稿落上 U 盘
+    await chat.flushDraft();
     try { await api.lockNow(); } catch {}
     location.reload(); // 令牌已作废：刷新即回锁屏
   };
@@ -366,33 +391,44 @@ function bindGlobal() {
     const yes = await askConfirm({
       title: "收工并准备拔盘？",
       body: busy
-        ? `还有 ${busy} 件事在跑（对话轮 ${runs}、后台命令 ${jobs}）——会先叫停它们再退出服务。已落盘的改动都在，之后就可以拔盘。`
-        : "会停掉服务（对话轮、后台命令、扩展一并收掉）。已落盘的改动都在，之后就可以拔盘。",
+        ? `还有 ${busy} 件事在跑（对话轮 ${runs}、后台命令 ${jobs}），会先叫停并等它们收尾。`
+        : "会关闭本地服务及扩展。启动窗口退出后，可以使用 Windows 安全弹出 U 盘。",
       okText: "停止服务",
       danger: true,
     });
     if (!yes) return;
-    // 复核#7：失败不许承诺「可以拔盘」。受理成功 = 停；网络断了 = 探测健康接口确认；
-    // 明确失败/服务还活着 = 保留界面给重试
+    const button = $("#shutBtn");
+    button.disabled = true;
     let stopped = false;
     try {
-      const r = await api.shutdown();
-      stopped = r?.ok === true;
-    } catch {
-      await new Promise((r2) => setTimeout(r2, 700)); // 给服务一点退出时间再探
-      stopped = await fetch("/api/health", { cache: "no-store" })
-        .then((r2) => false) // 还能应答 = 没停成
-        .catch(() => true); // 连不上 = 服务确实没了
+      await chat.flushDraft();
+      await api.shutdown();
+      for (let attempt = 0; attempt < 12; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        try {
+          await fetch("/api/health", { cache: "no-store", signal: AbortSignal.timeout(500) });
+        } catch (e) {
+          if (e.name === "TypeError") {
+            stopped = true;
+            break;
+          }
+        }
+      }
+    } catch (e) {
+      toast(e.message, "err");
+      return;
+    } finally {
+      button.disabled = false;
     }
     if (!stopped) {
-      toast("服务没有停成——看看服务窗口里的报错，或直接关掉那个控制台窗口再拔盘", "err");
+      toast("仍可连接本地服务，请等启动窗口退出后再安全弹出 U 盘", "err");
       return;
     }
     document.body.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font-family:var(--sans)">
       <div style="text-align:center;padding:24px">
         <svg style="width:44px;height:44px;color:var(--accent)" viewBox="0 0 48 48"><use href="#i-brand"/></svg>
-        <p style="font-size:20px;font-weight:600;margin:14px 0 6px">服务已停止</p>
-        <p style="color:var(--muted);font-size:14px">可以拔盘了。下次双击「启动U-Agent.bat」再见面。</p>
+        <p style="font-size:20px;font-weight:600;margin:14px 0 6px">本地服务已断开</p>
+        <p style="color:var(--muted);font-size:14px">启动窗口退出后，请使用 Windows 安全弹出 U 盘。</p>
       </div></div>`;
   };
   // （#sbWs 工作区胶囊的点击绑在 picker.js：点开就是换工作区的面板，不再直接跳设置）
@@ -453,10 +489,9 @@ function bindGlobal() {
   syncAppInert();
 
   window.addEventListener("ua:sessions-cleared", () => { S.sessionId = null; newChat(); });
-  window.addEventListener("ua:open-session", async (e) => {
+  window.addEventListener("ua:open-session", (e) => {
     if (!e.detail?.id) return;
-    await loadSession(e.detail.id);
-    if (e.detail.keepInput) chat.setInput(e.detail.keepInput); // 分叉：原话要留在新会话的输入框里（切会话会换草稿槽）
+    loadSession(e.detail.id, e.detail.keepInput);
   });
   window.addEventListener("ua:open-settings", (e) => openSettings({ panel: e.detail?.panel }));
   window.addEventListener("ua:autoapprove-change", () => chat.renderAutoApproveBar());
@@ -500,6 +535,11 @@ async function selfCheck() {
     // 锁屏已经显示时不要再重置它：重复 showLock 会清空正在输入的密码、
     // 把「设置密码」界面强行切回「输入密码」。只在锁屏藏起来（解锁态失效）时才弹出
     if (!$("#lock").classList.contains("hide")) return;
+    S.ready = false;
+    ++listSeq;
+    syncActivity();
+    chat.detachRun();
+    chat.applyJobs({ jobs: [], running: 0 });
     showLock(false);
   };
   const steps = [

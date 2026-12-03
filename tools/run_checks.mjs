@@ -18,7 +18,7 @@ export default {
     if (!cfg.test && !cfg.lint) {
       return "用户还没配置检查命令（在「设置 → 通用 → 改完自己验」里填 test / lint 命令，比如 npm test）。请把这条告诉用户。";
     }
-    const r = await runChecks(cfg, ctx.workspace, args?.only || "");
+    const r = await runChecks(cfg, ctx.workspace, args?.only || "", ctx.signal);
     if (r.skipped) return r.note;
     const lines = r.results.map((x) => `【${x.name}】${x.command} → exit=${x.code}${x.timedOut ? "（超时）" : ""}（${(x.ms / 1000).toFixed(1)}s）\n${x.output}`);
     return (r.ok ? "检查全部通过。\n\n" : "检查没过，请按下面的输出修。\n\n") + lines.join("\n\n");
