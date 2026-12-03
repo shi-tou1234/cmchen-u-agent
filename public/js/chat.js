@@ -6,6 +6,7 @@ import { renderModelBtn, renderModeBtn, renderDepthBtn, cycleMode, openModelPop,
 import { t, getLang } from "./i18n.js";
 import { ping, askPermission } from "./notify.js";
 import { createGenerationStats, recordGeneration, finishGeneration, generationMetrics } from "./metrics.js";
+import { followChatStream } from "./chat-stream.js";
 import { pref, applyTheme } from "./theme.js";
 
 const taskLabel = (it) => (getLang() === "en" && it.tEn ? it.tEn : it.t);
@@ -27,6 +28,13 @@ let lastRenderedMode = null; // 用来判断模式芯片要不要重画
 const DETACHED = Symbol("detached chat stream");
 let awaitingSend = false;
 let stopPending = false;
+let resumingStream = false;
+
+function setResumingStream(on) {
+  if (resumingStream === on) return;
+  resumingStream = on;
+  setSendUI();
+}
 
 /* ---- 运行中排队的消息（回车排队 → 这一轮跑完自动发） ---- */
 const sendQueue = [];
@@ -199,6 +207,7 @@ export async function sendMessage(text, opts = {}) {
   let wasAborted = false;
   let accepted = false;
   let ended = false;
+  let runId = "";
   awaitingSend = true;
   stopPending = false;
   S.runId = null;
@@ -237,47 +246,40 @@ export async function sendMessage(text, opts = {}) {
       if (res.status === 401 && j.locked && net.onLocked) net.onLocked();
       throw new Error(j.error || `服务返回 ${res.status}`);
     }
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      ctrl.signal.throwIfAborted();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n\n")) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 2);
-        if (!line.startsWith("data:")) continue;
-        let ev;
-        try { ev = JSON.parse(line.slice(5)); } catch { continue; }
-        if (ev.type === "user" && !accepted) {
-          accepted = true;
-          awaitingSend = false;
-          if (!queued) {
-            clearAttachments();
-            if (txtEl().value === composerText) clearComposer();
-          }
-          S.sessionId = sessionId;
-          if (!S.usageStart) S.usageStart = Date.now();
-          pushHistory(clean);
-          S.lastSent = body;
-          addUser(body, images);
-          streamNode = addStream();
-          setSendUI();
+    runId = res.headers.get("x-ua-run-id") || "";
+    for await (const ev of followChatStream({
+      response: res,
+      getRunId: () => runId,
+      reopen: (since, expectedRunId) => api.chatEvents(sessionId, ctrl.signal, since, expectedRunId),
+      signal: ctrl.signal,
+      onRetry: () => setResumingStream(true),
+    })) {
+      setResumingStream(false);
+      if (ev.type === "user" && !accepted) {
+        accepted = true;
+        awaitingSend = false;
+        if (!queued) {
+          clearAttachments();
+          if (txtEl().value === composerText) clearComposer();
         }
-        if (!accepted) {
-          if (ev.type === "error") throw new Error(ev.message);
-          continue;
-        }
-        if (ev.type === "stream_end") ended = true;
-        if (ev.type === "done" && ev.aborted) wasAborted = true;
-        handleEvent(ev, c);
+        S.sessionId = sessionId;
+        if (!S.usageStart) S.usageStart = Date.now();
+        pushHistory(clean);
+        S.lastSent = body;
+        addUser(body, images);
+        streamNode = addStream();
+        setSendUI();
       }
+      if (!accepted) {
+        if (ev.type === "error") throw new Error(ev.message);
+        continue;
+      }
+      if (ev.type === "session" && ev.runId) runId = ev.runId;
+      if (ev.type === "stream_end") ended = true;
+      if (ev.type === "done" && ev.aborted) wasAborted = true;
+      handleEvent(ev, c);
     }
     if (!accepted) throw new Error("未收到服务确认，消息已保留");
-    if (!ended) throw new Error("连接已断开，重新打开会话可查看任务状态");
   } catch (e) {
     if (!accepted && queued) {
       queued.failed = ctrl.signal.reason !== DETACHED;
@@ -286,8 +288,9 @@ export async function sendMessage(text, opts = {}) {
     }
     if (ctrl.signal.reason !== DETACHED) {
       finishAi(streamNode);
-      if (accepted) addError(e.message);
-      toast(e.message, "err");
+      const message = accepted ? e.message + "，重新打开会话可查看任务状态" : e.message;
+      if (accepted) addError(message);
+      toast(message, "err");
     }
   } finally {
     // 思考块收尾统一放这里：用户点停止或网络层直接断掉时 reader 抛错走 catch，
@@ -297,6 +300,7 @@ export async function sendMessage(text, opts = {}) {
     window.__abort = null;
     awaitingSend = false;
     stopPending = false;
+    resumingStream = false;
     S.sending = false;
     runStats = null;
     if (liveStatsEl) {
@@ -320,7 +324,7 @@ export async function sendMessage(text, opts = {}) {
       }
     } catch {}
     try { localStorage.setItem("ua_step3", "1"); } catch {} // 三步引导的第三步：发出去并跑完过一轮就算数
-    drainQueueSoon(); // 排队里的下一条：这一轮结束了，接着发（只发属于当前会话的，复核#2）
+    if (ended) drainQueueSoon(); // 只在明确收到这一轮的收尾事件后继续发排队消息
     const list = colEl().querySelectorAll(".msg.assistant");
     const last = list[list.length - 1];
     const acts = last?.querySelector(".msg-acts");
@@ -1919,7 +1923,7 @@ export function setSendUI() {
   btn.title = S.sending ? "停下当前这轮" : "发送（Enter）";
   txtEl().readOnly = awaitingSend;
   const hintMap = getLang() === "en" ? MODE_HINT_EN : MODE_HINT;
-  $("#compHint").textContent = stopPending ? "正在停止…" : awaitingSend ? "等待服务接收…" : S.sending ? t("composer.queued") : hintMap[S.mode] || "";
+  $("#compHint").textContent = stopPending ? "正在停止…" : awaitingSend ? "等待服务接收…" : resumingStream ? "连接中断，正在恢复输出…" : S.sending ? t("composer.queued") : hintMap[S.mode] || "";
   $("#modeBtn").dataset.mode = S.mode;
 }
 
@@ -2004,26 +2008,17 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
   S.tokens = { input: 0, output: 0, cached: 0 };
   const ctrl = new AbortController();
   window.__abort = ctrl; // 切会话时断开本地订阅，停止任务时继续接收服务端的收尾事件
+  let ended = false;
   try {
-    const res = await api.chatEvents(sessionId, ctrl.signal); // 从 0 完整回放：历史快照已把「正在跑的这一轮」裁掉（复核2#3）
-    if (!res.ok || !res.body) throw new Error("服务返回 " + res.status);
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      ctrl.signal.throwIfAborted();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n\n")) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 2);
-        if (!line.startsWith("data:")) continue;
-        let ev;
-        try { ev = JSON.parse(line.slice(5)); } catch { continue; }
-        handleEvent(ev, c);
-      }
+    for await (const ev of followChatStream({
+      getRunId: () => st.runId,
+      reopen: (since, expectedRunId) => api.chatEvents(sessionId, ctrl.signal, since, expectedRunId),
+      signal: ctrl.signal,
+      onRetry: () => setResumingStream(true),
+    })) {
+      setResumingStream(false);
+      if (ev.type === "stream_end") ended = true;
+      handleEvent(ev, c);
     }
   } catch (e) {
     if (ctrl.signal.reason !== DETACHED && isCurrent()) {
@@ -2036,16 +2031,17 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
     liveStatsEl = null;
     window.__abort = null;
     stopPending = false;
+    resumingStream = false;
     S.sending = false;
     setSendUI();
     // 回放渲染的是运行时流；跑完重取一次完整历史，分页状态（载入更早的游标）才对得上（复核3#3）
-    if (ctrl.signal.reason !== DETACHED && isCurrent() && !S.sending) {
+    if (ended && ctrl.signal.reason !== DETACHED && isCurrent() && !S.sending) {
       try {
         const fresh = await api.session(sessionId);
         if (isCurrent() && !S.sending) renderHistory(fresh.events, fresh);
       } catch { /* 重取失败就维持回放画面（下次刷新自愈） */ }
     }
-    if (ctrl.signal.reason !== DETACHED && isCurrent()) drainQueueSoon();
+    if (ended && ctrl.signal.reason !== DETACHED && isCurrent()) drainQueueSoon();
   }
 }
 

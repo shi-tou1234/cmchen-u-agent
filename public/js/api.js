@@ -71,8 +71,10 @@ export const api = {
   runs: () => get("/api/runs"),
   activity: (signal) => fetch("/api/activity", { credentials: "same-origin", cache: "no-store", signal }),
   runStatus: (sessionId) => get("/api/run-status?sessionId=" + encodeURIComponent(sessionId)),
-  chatEvents(sessionId, signal, since = 0) {
-    return fetch("/api/chat-events?sessionId=" + encodeURIComponent(sessionId) + "&since=" + (since || 0), { credentials: "same-origin", signal });
+  chatEvents(sessionId, signal, since = 0, runId = "") {
+    const params = new URLSearchParams({ sessionId, since: String(since) });
+    if (runId) params.set("runId", runId);
+    return fetch("/api/chat-events?" + params, { credentials: "same-origin", signal });
   },
   compact: (sessionId, provider, instruction) => post("/api/compact", { sessionId, provider, instruction: instruction || "" }),
   modelInfo: (provider) => post("/api/model-info", { provider }),

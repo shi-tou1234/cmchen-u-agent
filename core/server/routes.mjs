@@ -259,10 +259,13 @@ export async function handleRequest(req, res, lifecycle) {
     if (req.method === "GET" && u.pathname === "/api/chat-events") {
       const sessionId = u.searchParams.get("sessionId") || "";
       const since = Number(u.searchParams.get("since"));
-      const run = running.get(sessionId);
-      const stream = run || finishedRuns.get(sessionId);
+      const runId = u.searchParams.get("runId") || "";
+      const active = running.get(sessionId);
+      const recent = finishedRuns.get(sessionId);
+      const run = !runId || active?.runId === runId ? active : null;
+      const stream = run || ((!runId || recent?.runId === runId) ? recent : null);
       if (!stream) return sendJson(res, 404, { running: false, error: "这个会话现在没有在跑的任务" });
-      sseHead(res);
+      sseHead(res, stream.runId);
       stream.feed.subscribe(res, {
         since,
         isPending: (id) => !!run && confirmGate.pending.has(id),

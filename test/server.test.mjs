@@ -575,7 +575,9 @@ test("评审#5：断线重接——任务照跑、事件可补放、停止带 ru
 
     // 带 runId 的停止：这轮真被叫停（done.aborted）
     await jjson("/api/abort", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId: sid, runId: mine.runId }) });
-    const raw = await (await pending).text();
+    const first = await pending;
+    assert.equal(first.headers.get("x-ua-run-id"), mine.runId, "首包发出前即可确定续接的任务");
+    const raw = await first.text();
     assert.match(raw, /"aborted":true/, "停止要真的终止这一轮");
 
     // 结束后：running=false；10 分钟内补看得到全程
@@ -587,10 +589,13 @@ test("评审#5：断线重接——任务照跑、事件可补放、停止带 ru
     const rawReplay = await replay.text();
     assert.match(rawReplay, /"type":"session"/);
     assert.equal((rawReplay.match(/"type":"stream_end"/g) || []).length, 1, "补看已结束的任务只发一次收尾事件");
-    const tail = await fetch(`${BASE}/api/chat-events?sessionId=${sid}&since=${status.seq}`, { headers: { cookie: COOKIE } });
+    const tail = await fetch(`${BASE}/api/chat-events?sessionId=${sid}&since=${status.seq}&runId=${mine.runId}`, { headers: { cookie: COOKIE } });
+    assert.equal(tail.headers.get("x-ua-run-id"), mine.runId);
     const rawTail = await tail.text();
     assert.doesNotMatch(rawTail, /"type":"session"/, "从既有游标继续时跳过已接收的会话事件");
     assert.match(rawTail, /"type":"done"/, "游标之后的记录仍须完整补发");
+    const stale = await jfetch(`/api/chat-events?sessionId=${sid}&runId=old-run`);
+    assert.equal(stale.status, 404, "已失效的任务 ID 无法订阅其他任务的事件");
   } finally {
     slow.close();
     await postSettings({ providers: EXAMPLE_PROVIDERS, active: "Mock", workspace: wsDir });

@@ -126,7 +126,7 @@ async function handleChat(req, res, body) {
 
   let messages = [...history, { role: "user", text: outgoingText, reminder: turnReminderText, ...(images.length ? { images } : {}) }];
   const budget = budgetOf(messages, limitsWithOverhead);
-  sseHead(res); // 必须先于 logEmit：落日志与广播现在是一体的，别让首条数据裸写头
+  sseHead(res, runId); // 客户端在第一条事件完整到达前也能定位原任务。
   feed.subscribe(res);
   logEmit({ type: "mode", mode });
   logEmit({ type: "user", text, images });

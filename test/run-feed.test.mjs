@@ -28,6 +28,7 @@ class Response extends EventEmitter {
 test("重连积压分批发送，慢页面等待 drain 时任务和其他页面继续", async () => {
   const feed = new RunFeed();
   const events = Array.from({ length: 300 }, (_, n) => ({ type: "assistant_delta", delta: String(n) }));
+  const numbered = events.map((event, n) => ({ ...event, _seq: n + 1 }));
   for (const event of events.slice(0, 256)) feed.emit(event);
 
   const slow = new Response();
@@ -41,7 +42,7 @@ test("重连积压分批发送，慢页面等待 drain 时任务和其他页面�
   for (const event of events.slice(256)) feed.emit(event);
   feed.finish();
   assert.equal(fast.writableEnded, true);
-  assert.deepEqual(fast.events(), events.slice(256));
+  assert.deepEqual(fast.events(), numbered.slice(256));
   assert.equal(slow.writableEnded, false);
   assert.equal(slow.writes.length, 1, "背压期间无需为慢连接持续写入");
 
@@ -50,7 +51,7 @@ test("重连积压分批发送，慢页面等待 drain 时任务和其他页面�
   slow.emit("drain");
   assert.equal(slow.writableEnded, false, "长积压让出事件循环，再发送后续批次");
   await finished;
-  assert.deepEqual(slow.events(), events.slice(7));
+  assert.deepEqual(slow.events(), numbered.slice(7));
   assert.equal(slow.listenerCount("close"), 0);
 });
 
@@ -79,7 +80,7 @@ test("按游标补待审批一次，已处理的审批和已结束的流不重�
   for (const since of [0, 2]) {
     const live = new Response();
     feed.subscribe(live, { since, isPending: (id) => id === "waiting" });
-    assert.deepEqual(live.events(), [waiting, delta]);
+    assert.deepEqual(live.events(), [since ? waiting : { ...waiting, _seq: 2 }, { ...delta, _seq: 3 }]);
     live.emit("close");
   }
   feed.emit(end);
@@ -87,6 +88,6 @@ test("按游标补待审批一次，已处理的审批和已结束的流不重�
   const replay = new Response();
   const finalEvent = { ...end, replayed: true };
   feed.subscribe(replay, { isPending: () => false, finalEvent });
-  assert.deepEqual(replay.events(), [delta, finalEvent]);
+  assert.deepEqual(replay.events(), [{ ...delta, _seq: 3 }, finalEvent]);
   assert.equal(replay.writableEnded, true);
 });

@@ -1,10 +1,11 @@
 // HTTP 回包工具：SSE 头 / sendJson / readBody / 安全响应头 / 日志事件白名单
 // （2026-10-15 从 server.mjs 拆出；一个功能一个文件）
-function sseHead(res) {
+function sseHead(res, runId) {
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache",
     connection: "keep-alive",
+    ...(runId ? { "x-ua-run-id": runId } : {}),
   });
   res.write(":ok\n\n");
 }

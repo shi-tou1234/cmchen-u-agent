@@ -54,12 +54,14 @@ export class RunFeed {
       try {
         let batch = "";
         for (let count = 0; count < BATCH_EVENTS && batch.length < BATCH_CHARS && hasMore(); count++) {
-          const index = approvalIndex < earlierApprovals.length ? earlierApprovals[approvalIndex++] : next++;
+          const earlier = approvalIndex < earlierApprovals.length;
+          const index = earlier ? earlierApprovals[approvalIndex++] : next++;
           const event = this.events[index];
           if (finalEvent && event.type === "stream_end") continue;
           const approval = isPending && approvalOf(event);
           if (approval && !isPending(approval)) continue;
-          batch += sseFrame(event);
+          // 已越过的待审批补发不推进游标，后续仍从客户端最后收齐的事件继续。
+          batch += sseFrame(earlier ? event : { ...event, _seq: index + 1 });
         }
         if (batch && !res.write(batch)) {
           waiting = true;
