@@ -109,24 +109,37 @@ function atBottom() {
   // 10px 只容忍亚像素级布局抖动；真要看前面的内容，拖过 10px 就脱离跟随。
   return s.scrollHeight - s.scrollTop - s.clientHeight < 10;
 }
-// 滚动到底：每帧最多调度一次，且不在这里做布局读取（阅读位置由 scroll 监听维护）
-let scrollRaf = false;
+// 每个绘制帧先合并文字，再根据用户的阅读位置决定是否跟随底部。
+const pendingText = new Map();
+const pendingThinking = new Set();
+let streamFrame = 0;
 let historyPrepend = false; // 向上补历史（评审 #4）时禁止自动滚底，读完靠滚动锚点还原位置
+function flushText(node) {
+  const delta = pendingText.get(node);
+  pendingText.delete(node);
+  if (delta && node.isConnected) node.firstChild.appendData(delta);
+}
+function requestStreamFrame() {
+  if (streamFrame) return;
+  streamFrame = requestAnimationFrame(() => {
+    streamFrame = 0;
+    for (const node of pendingText.keys()) flushText(node);
+    for (const think of pendingThinking) paintThinking(think);
+    pendingThinking.clear();
+    if (nearBottom && !historyPrepend) streamEl().scrollTop = streamEl().scrollHeight;
+  });
+}
+function queueText(node, delta) {
+  if (!delta) return;
+  if (!node.firstChild) node.appendChild(document.createTextNode(delta));
+  else pendingText.set(node, (pendingText.get(node) || "") + delta);
+  requestStreamFrame();
+}
 function scrollEnd(force) {
   if (historyPrepend) return;
   if (force) nearBottom = true;
-  if (force || nearBottom) {
-    $("#scrollBtn").hidden = true;
-    if (!scrollRaf) {
-      scrollRaf = true;
-      requestAnimationFrame(() => {
-        scrollRaf = false;
-        if (nearBottom) streamEl().scrollTop = streamEl().scrollHeight;
-      });
-    }
-  } else {
-    $("#scrollBtn").hidden = false;
-  }
+  $("#scrollBtn").hidden = nearBottom;
+  if (nearBottom) requestStreamFrame();
 }
 
 const scale = (chars) => (chars >= 1000 ? (chars / 1000).toFixed(1) + "k 字" : chars + " 字");
@@ -399,20 +412,9 @@ function handleEvent(ev, c) {
         ensureLiveStats(c.stats); // 实时统计行：边写边滚
       }
       // 开始出正文了：把这一轮的思考块收起来，并让下一轮可以再开一块（mutate，不能整个替换，否则共享状态断了）
-      if (c.think.node) {
-        finishThink(c.think.node, c.think.text, Date.now() - c.think.started);
-        clearInterval(c.think.timer);
-        c.think.node = null;
-        c.think.text = "";
-        c.think.started = 0;
-        c.think.timer = null;
-      }
+      stopThink(c);
       c.setFull(c.getFull() + ev.delta);
-      // 流式渲染用 appendData 追加文本节点（不再整段重写 textContent——长回答里这是最大的重排来源）
-      const span = c.getStream().querySelector(".text");
-      if (!span.firstChild) span.appendChild(document.createTextNode(""));
-      span.firstChild.appendData(ev.delta || "");
-      scrollEnd();
+      queueText(c.getStream().querySelector(".text"), ev.delta);
       break;
     }
     // 思考过程：流式展开，等正文一来就收成一行「已思考 N 秒」
@@ -431,26 +433,13 @@ function handleEvent(ev, c) {
         const node = c.think.node;
         c.think.timer = setInterval(() => tickThink(node), 500);
       }
-      c.think.text += ev.delta;
-      const tb = c.think.node.querySelector(".th-body");
-      const peek = c.think.node.querySelector(".th-peek");
-      if (peek) peek.textContent = tailOf(c.think.text);
-      const stick = tb.scrollHeight - tb.scrollTop - tb.clientHeight < 40; // 人上滚了就暂停吸底
-      tb.textContent = c.think.text;
-      if (stick) tb.scrollTop = tb.scrollHeight;
-      if (c.think.text.length > 40000) c.think.text = c.think.text.slice(-40000);
-      scrollEnd();
+      c.think.text = (c.think.text + ev.delta).slice(-40000);
+      pendingThinking.add(c.think);
+      requestStreamFrame();
       break;
     }
     case "reasoning": {
-      if (c.think.node) {
-        finishThink(c.think.node, ev.text || c.think.text, ev.ms || Date.now() - c.think.started);
-        clearInterval(c.think.timer);
-        c.think.node = null;
-        c.think.text = "";
-        c.think.started = 0;
-        c.think.timer = null;
-      }
+      stopThink(c, ev.text, ev.ms);
       break;
     }
     case "assistant_message": {
@@ -459,13 +448,7 @@ function handleEvent(ev, c) {
         // 这一步的正文定稿：封段（之后的等待是工具时间，不算生成）
         finishGeneration(c.stats);
       }
-      if (c.think.node) {        finishThink(c.think.node, c.think.text, Date.now() - c.think.started);
-        clearInterval(c.think.timer);
-        c.think.node = null;
-        c.think.text = "";
-        c.think.started = 0;
-        c.think.timer = null;
-      }
+      stopThink(c);
       c.setFull(ev.text);
       if (c.getFull().trim()) finishAi(c.getStream(), c.getFull());
       else c.getStream().remove(); // 只思考没正文（罕见）：别留个空气泡
@@ -535,13 +518,17 @@ function handleSub(ev, subs) {
   } else if (e.type === "tool_result") {
     body.appendChild(el(`<div style="color:${e.ok ? "var(--ok)" : "var(--danger)"}">${e.ok ? "✓" : "✕"} ${esc((e.text || "").slice(0, 160))}</div>`));
   } else if (e.type === "assistant_message") {
-    body.querySelector(".streaming")?.remove(); // 收掉流式占位块再渲染 markdown：不然同一段显示两遍（审查 #24）
+    const stream = body.querySelector(".streaming");
+    pendingText.delete(stream);
+    stream?.remove();
     body.appendChild(el(`<div>${md(e.text)}</div>`));
   } else if (e.type === "assistant_delta") {
     let t = body.querySelector(".streaming");
     if (!t) { t = el('<div class="streaming md"></div>'); body.appendChild(t); }
-    t.textContent = (t.textContent || "") + e.delta;
+    queueText(t, e.delta);
+    return;
   } else if (e.type === "done") {
+    flushText(body.querySelector(".streaming"));
     const st = card.querySelector(".badge");
     st.textContent = "结束"; st.className = "badge ok";
     card.open = false;
@@ -551,6 +538,8 @@ function handleSub(ev, subs) {
 
 /* ================= 消息节点 ================= */
 export function clearStream() {
+  pendingText.clear();
+  pendingThinking.clear();
   setHome(false);
   historyMore = null;
   colEl().innerHTML = "";
@@ -1033,7 +1022,11 @@ function finishAi(node, text) {
   if (!node || !node.isConnected) return;
   node.querySelector(".cursor")?.remove();
   const t = node.querySelector(".text");
-  if (text !== undefined) t.innerHTML = md(text);
+  if (text === undefined) flushText(t);
+  else {
+    pendingText.delete(t);
+    t.innerHTML = md(text);
+  }
   if (t.textContent.trim()) {
     node.querySelector(".msg-acts").innerHTML = `<button data-act="copy">${icon("copy", "ic ic-sm")}复制</button>`;
   }
@@ -1041,9 +1034,10 @@ function finishAi(node, text) {
 }
 
 // 结束思考块（不改变已挂好的文本，只停计时器 + 收尾）——done / error 事件与 catch/finally（中止、断流）都要走
-function stopThink(c) {
+function stopThink(c, text, ms) {
   if (!c?.think?.node) return;
-  finishThink(c.think.node, c.think.text, Date.now() - (c.think.started || Date.now()));
+  pendingThinking.delete(c.think);
+  finishThink(c.think.node, text || c.think.text, ms || Date.now() - (c.think.started || Date.now()));
   clearInterval(c.think.timer);
   c.think.node = null;
   c.think.text = "";
@@ -1089,6 +1083,7 @@ function ensureLiveStats(stats) {
   if (!stats?.firstAt) return;
   if (!liveStatsEl || !liveStatsEl.isConnected) {
     liveStatsEl = el(`<div class="gen-stats live"></div>`);
+    liveStatsEl.textContent = liveStatsCompute(stats);
     clearInterval(liveStatsTimer);
     liveStatsTimer = setInterval(() => {
       if (liveStatsEl?.isConnected && runStats?.firstAt) liveStatsEl.textContent = liveStatsCompute(runStats);
@@ -1096,7 +1091,6 @@ function ensureLiveStats(stats) {
   }
   const tail = colEl().lastElementChild;
   if (tail && tail !== liveStatsEl) colEl().appendChild(liveStatsEl); // 永远垫底（新气泡/工具组出现时挪回来）
-  liveStatsEl.textContent = liveStatsCompute(stats);
 }
 function addRoundStats(stats) {
   if (!stats || !stats.firstAt) {
@@ -1162,17 +1156,28 @@ function addThink(before) {
   // 回复气泡在发送时就建好了，思考块要插在它前面才读得顺
   if (before?.isConnected) before.parentNode.insertBefore(node, before);
   else colEl().appendChild(node);
+  node.addEventListener("toggle", () => {
+    if (!node.open) node.querySelector(".th-peek").textContent = tailOf(node.querySelector(".th-body").textContent);
+  });
   scrollEnd();
   return node;
 }
 const tailOf = (t) => String(t || "").replace(/\s+/g, " ").trim().slice(-90);
+function paintThinking({ node, text }) {
+  if (!node?.isConnected) return;
+  const body = node.querySelector(".th-body");
+  const stick = node.open && body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+  body.textContent = text;
+  if (stick) body.scrollTop = body.scrollHeight;
+  if (!node.open) node.querySelector(".th-peek").textContent = tailOf(text);
+}
 function tickThink(node) {
   if (!node?.isConnected) return;
   const started = Number(node.dataset.started || 0);
   const sec = started ? Math.max(1, Math.round((Date.now() - started) / 1000)) : 0;
-  node.querySelector(".th-head").textContent = "正在思考…" + (sec > 4 ? ` ${sec} 秒` : "");
-  const peek = node.querySelector(".th-peek");
-  if (peek) peek.textContent = tailOf(node.querySelector(".th-body")?.textContent);
+  const label = node.querySelector(".th-head");
+  const text = "正在思考…" + (sec > 4 ? ` ${sec} 秒` : "");
+  if (label.textContent !== text) label.textContent = text;
 }
 function finishThink(node, text, ms) {
   if (!node || !node.isConnected) return;
