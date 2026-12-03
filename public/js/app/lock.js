@@ -79,25 +79,30 @@ function initGate() {
 
 // 连错太多次后的冷却倒计时（防拿盘暴力试）
 let coolTimer = null;
+let cooldownUntil = 0;
 function startCooldown(sec) {
+  cooldownUntil = Date.now() + sec * 1000;
+  $("#lkGo").disabled = true;
+  renderCooldown();
+}
+
+function renderCooldown() {
+  clearTimeout(coolTimer);
+  coolTimer = null;
+  if (!cooldownUntil || document.hidden) return;
   const btn = $("#lkGo");
-  clearInterval(coolTimer);
-  let left = sec;
-  btn.disabled = true;
-  const tick = () => {
-    if (left <= 0) {
-      clearInterval(coolTimer);
-      btn.disabled = false;
-      btn.textContent = lockMode === "setup" ? "保存并进入" : "解锁";
-      $("#lkErr").textContent = "";
-      return;
-    }
-    btn.textContent = `请 ${left} 秒后再试`;
-    $("#lkErr").textContent = `连续输错太多次，先等 ${left} 秒`;
-    left--;
-  };
-  tick();
-  coolTimer = setInterval(tick, 1000);
+  const remaining = cooldownUntil - Date.now();
+  if (remaining <= 0) {
+    cooldownUntil = 0;
+    btn.disabled = false;
+    btn.textContent = lockMode === "setup" ? t("lock.setBtn") : t("lock.unlockBtn");
+    $("#lkErr").textContent = "";
+    return;
+  }
+  const left = Math.ceil(remaining / 1000);
+  btn.textContent = `请 ${left} 秒后再试`;
+  $("#lkErr").textContent = `连续输错太多次，先等 ${left} 秒`;
+  coolTimer = setTimeout(renderCooldown, remaining - (left - 1) * 1000);
 }
 
 async function goLock() {
@@ -117,7 +122,9 @@ async function goLock() {
 async function unlock(pw) {
   try {
     const r = await api.unlock(pw);
-    clearInterval(coolTimer);
+    clearTimeout(coolTimer);
+    coolTimer = null;
+    cooldownUntil = 0;
     $("#lkGo").disabled = false;
     $("#lock").classList.add("hide");
     $("#app")?.removeAttribute("inert");
@@ -151,6 +158,7 @@ export function initLock(opts = {}) {
   onUnlocked = opts.onUnlocked || (() => {});
   // 表单绑定放在最前面：后面任何一处出错都不该让密码屏失灵
   $("#lockForm").onsubmit = (e) => { e.preventDefault(); goLock(); };
+  document.addEventListener("visibilitychange", renderCooldown);
   initGate();
   // 品牌行右侧的版本号（学 Claude Code 框内那行元信息；页面上本来就有 meta，取一次即可）
   const ver = $("#lkVer");

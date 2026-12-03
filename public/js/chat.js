@@ -117,10 +117,12 @@ let historyPrepend = false; // 向上补历史（评审 #4）时禁止自动滚�
 function flushText(node) {
   const delta = pendingText.get(node);
   pendingText.delete(node);
-  if (delta && node.isConnected) node.firstChild.appendData(delta);
+  if (!delta || !node.isConnected) return;
+  if (node.firstChild) node.firstChild.appendData(delta);
+  else node.append(delta);
 }
 function requestStreamFrame() {
-  if (streamFrame) return;
+  if (document.hidden || streamFrame) return;
   streamFrame = requestAnimationFrame(() => {
     streamFrame = 0;
     for (const node of pendingText.keys()) flushText(node);
@@ -131,7 +133,7 @@ function requestStreamFrame() {
 }
 function queueText(node, delta) {
   if (!delta) return;
-  if (!node.firstChild) node.appendChild(document.createTextNode(delta));
+  if (!document.hidden && !node.firstChild && !pendingText.has(node)) node.append(delta);
   else pendingText.set(node, (pendingText.get(node) || "") + delta);
   requestStreamFrame();
 }
@@ -206,7 +208,7 @@ export async function sendMessage(text, opts = {}) {
   let full = "";
   const tools = new Map();
   const subs = new Map();
-  const think = { node: null, text: "", started: 0, timer: null }; // 整轮复用同一个：思考块只该有一个
+  const think = { node: null, text: "", started: 0 }; // 整轮复用同一个：思考块只该有一个
   const ctrl = new AbortController();
   window.__abort = ctrl;
   // 生成统计（首字延迟 / 速度 / 缓存命中），done 时算总账
@@ -215,6 +217,14 @@ export async function sendMessage(text, opts = {}) {
   const stats = createGenerationStats();
   S.tokens = { input: 0, output: 0, cached: 0 };
   runStats = stats; // 顶栏「运行中」芯片实时显示首字与速度
+  const c = {
+    send: true, // 首次发送已在本地渲染用户气泡，SSE 里的 user 事件无需再加一遍。
+    tools, subs, think, stats,
+    getStream: () => streamNode,
+    setStream: (node) => (streamNode = node),
+    getFull: () => full,
+    setFull: (text) => (full = text),
+  };
 
   try {
     const res = await api.chat(
@@ -263,17 +273,7 @@ export async function sendMessage(text, opts = {}) {
         }
         if (ev.type === "stream_end") ended = true;
         if (ev.type === "done" && ev.aborted) wasAborted = true;
-        handleEvent(ev, {
-          send: true, // 首次发送：用户气泡已在本地 addUser 渲染过，SSE 里的 user 事件别再加一遍（复核3#2）
-          tools,
-          subs,
-          think,
-          stats,
-          getStream: () => streamNode,
-          setStream: (n) => (streamNode = n),
-          getFull: () => full,
-          setFull: (t) => (full = t),
-        });
+        handleEvent(ev, c);
       }
     }
     if (!accepted) throw new Error("未收到服务确认，消息已保留");
@@ -292,8 +292,8 @@ export async function sendMessage(text, opts = {}) {
   } finally {
     // 思考块收尾统一放这里：用户点停止或网络层直接断掉时 reader 抛错走 catch，
     // 之后不会再收到任何 SSE 事件（done/error 走不到），只有 finally 能兜住——
-    // 漏了它，500ms 计时器和「正在思考…」会永远挂着（审查 一.2）
-    stopThink({ think });
+    // 漏了它，思考块会一直显示「正在思考…」（审查 一.2）
+    stopThink(c);
     window.__abort = null;
     awaitingSend = false;
     stopPending = false;
@@ -301,8 +301,6 @@ export async function sendMessage(text, opts = {}) {
     runStats = null;
     if (liveStatsEl) {
       // done 没走到（网络层直接挂了）：清掉实时行，别留一个永远转的「生成中」
-      clearInterval(liveStatsTimer);
-      liveStatsTimer = null;
       liveStatsEl.remove();
       liveStatsEl = null;
     }
@@ -338,12 +336,10 @@ function clearReconnect(c) {
 
 // 用量条重绘合并到 250ms 一次：原先每个 SSE 事件（含每个 token）都重跑一遍长模板（审查 #24）
 let usageSoonT = 0;
+let usageDirty = false;
 function renderUsageSoon() {
-  if (usageSoonT) return;
-  usageSoonT = setTimeout(() => {
-    usageSoonT = 0;
-    renderUsage();
-  }, 250);
+  usageDirty = true;
+  if (!document.hidden && !usageSoonT) usageSoonT = setTimeout(renderUsage, 250);
 }
 
 function handleEvent(ev, c) {
@@ -428,10 +424,8 @@ function handleEvent(ev, c) {
       if (!c.think.node) {
         c.think.node = addThink(c.getStream());
         c.think.started = Date.now();
-        c.think.node.dataset.started = c.think.started; // tickThink 从 dataset 读起点算秒数；此前从没人写过它，秒数永远不显示（审查 一.3）
         c.think.text = "";
-        const node = c.think.node;
-        c.think.timer = setInterval(() => tickThink(node), 500);
+        activeThinking = c.think;
       }
       c.think.text = (c.think.text + ev.delta).slice(-40000);
       pendingThinking.add(c.think);
@@ -1033,16 +1027,16 @@ function finishAi(node, text) {
   scrollEnd();
 }
 
-// 结束思考块（不改变已挂好的文本，只停计时器 + 收尾）——done / error 事件与 catch/finally（中止、断流）都要走
+// 结束思考块。done、error、中止和断流都要走这里。
+let activeThinking = null;
 function stopThink(c, text, ms) {
   if (!c?.think?.node) return;
   pendingThinking.delete(c.think);
   finishThink(c.think.node, text || c.think.text, ms || Date.now() - (c.think.started || Date.now()));
-  clearInterval(c.think.timer);
+  if (activeThinking === c.think) activeThinking = null;
   c.think.node = null;
   c.think.text = "";
   c.think.started = 0;
-  c.think.timer = null;
 }
 
 function addError(msg) {
@@ -1070,9 +1064,7 @@ function addResultCard(r) {
 
 // 本轮生成统计（v9.10；速度算法与实时化 v9.11）：先在生成过程中实时滚动「≈tokens · tok/s · 秒数」，定稿换精确值
 let liveStatsEl = null;
-let liveStatsTimer = null;
-function liveStatsCompute(stats) {
-  const m = generationMetrics(stats);
+function liveStatsText(m) {
   const parts = ["生成中", "≈" + Math.round(m.output) + " tok"];
   if (m.tps !== null) parts.push("≈" + m.tps.toFixed(m.tps >= 100 ? 0 : 1) + " tok/s");
   parts.push(m.seconds.toFixed(1) + "s");
@@ -1080,21 +1072,18 @@ function liveStatsCompute(stats) {
   return parts.join(" · ");
 }
 function ensureLiveStats(stats) {
-  if (!stats?.firstAt) return;
+  if (document.hidden || !stats?.firstAt) return;
   if (!liveStatsEl || !liveStatsEl.isConnected) {
     liveStatsEl = el(`<div class="gen-stats live"></div>`);
-    liveStatsEl.textContent = liveStatsCompute(stats);
-    clearInterval(liveStatsTimer);
-    liveStatsTimer = setInterval(() => {
-      if (liveStatsEl?.isConnected && runStats?.firstAt) liveStatsEl.textContent = liveStatsCompute(runStats);
-    }, 400);
+    liveStatsEl.textContent = liveStatsText(generationMetrics(stats));
   }
   const tail = colEl().lastElementChild;
   if (tail && tail !== liveStatsEl) colEl().appendChild(liveStatsEl); // 永远垫底（新气泡/工具组出现时挪回来）
 }
 function addRoundStats(stats) {
   if (!stats || !stats.firstAt) {
-    if (liveStatsEl) { clearInterval(liveStatsTimer); liveStatsTimer = null; liveStatsEl.remove(); liveStatsEl = null; }
+    liveStatsEl?.remove();
+    liveStatsEl = null;
     return;
   }
   const node = [...colEl().querySelectorAll(".msg.assistant")].at(-1);
@@ -1112,8 +1101,6 @@ function addRoundStats(stats) {
   const strip = liveStatsEl?.isConnected ? liveStatsEl : el(`<div class="gen-stats"></div>`);
   strip.classList.remove("live");
   strip.textContent = parts.join(" · ");
-  clearInterval(liveStatsTimer);
-  liveStatsTimer = null;
   liveStatsEl = null;
   if (node) {
     // 垫在「本轮尾部的卡片」（改动总览/检查卡/计划卡）之后、下一条消息之前——
@@ -1171,10 +1158,9 @@ function paintThinking({ node, text }) {
   if (stick) body.scrollTop = body.scrollHeight;
   if (!node.open) node.querySelector(".th-peek").textContent = tailOf(text);
 }
-function tickThink(node) {
+function tickThink({ node, started }) {
   if (!node?.isConnected) return;
-  const started = Number(node.dataset.started || 0);
-  const sec = started ? Math.max(1, Math.round((Date.now() - started) / 1000)) : 0;
+  const sec = Math.round((Date.now() - started) / 1000);
   const label = node.querySelector(".th-head");
   const text = "正在思考…" + (sec > 4 ? ` ${sec} 秒` : "");
   if (label.textContent !== text) label.textContent = text;
@@ -1702,6 +1688,10 @@ export function renderHistory(events, meta) {
 // 分母用模型窗口（deepseek 就是 1M）——可用预算（留 25% 给输出与工具结果）放在提示气泡里说清楚；
 // 条上那道刻度就是自动压缩的触发点，越过它服务端下一轮就自己压。
 export function renderUsage() {
+  clearTimeout(usageSoonT);
+  usageSoonT = 0;
+  usageDirty = document.hidden;
+  if (usageDirty) return;
   const b = S.budget || {};
   const tokens = b.tokens || 0;
   const limit = b.limitTokens || 0; // 可用预算（窗口的 75%）
@@ -1787,29 +1777,33 @@ function renderRunChip() {
   const chip = $("#runChip");
   if (!chip) return;
   chip.hidden = !S.sending;
-  if (!S.sending) {
+  if (!S.sending) runStart = 0;
+  else if (!runStart) runStart = Date.now();
+  if (!S.sending || document.hidden) {
     clearInterval(runTimer);
     runTimer = null;
-    runStart = 0;
     return;
   }
-  if (!runStart) runStart = Date.now();
-  clearInterval(runTimer);
-  runTimer = null;
-  if (document.hidden) return;
-  const tick = () => {
-    const s = Math.round((Date.now() - runStart) / 1000);
-    let text = "运行中 " + (s >= 60 ? Math.floor(s / 60) + " 分 " + (s % 60) + " 秒" : s + " 秒");
-    const st = runStats;
-    if (st?.firstAt) {
-      text += " · 首字 " + ((st.firstAt - st.t0) / 1000).toFixed(1) + "s";
-      const m = generationMetrics(st);
-      if (m.tps !== null) text += " · ≈" + Math.round(m.tps) + " tok/s";
+  ensureLiveStats(runStats);
+  paintChatClock();
+  if (!runTimer) runTimer = setInterval(paintChatClock, 500);
+}
+
+function paintChatClock() {
+  const s = Math.round((Date.now() - runStart) / 1000);
+  let text = "运行中 " + (s >= 60 ? Math.floor(s / 60) + " 分 " + (s % 60) + " 秒" : s + " 秒");
+  if (runStats?.firstAt) {
+    const m = generationMetrics(runStats);
+    text += " · 首字 " + ((runStats.firstAt - runStats.t0) / 1000).toFixed(1) + "s";
+    if (m.tps !== null) text += " · ≈" + Math.round(m.tps) + " tok/s";
+    if (liveStatsEl?.isConnected) {
+      const liveText = liveStatsText(m);
+      if (liveStatsEl.textContent !== liveText) liveStatsEl.textContent = liveText;
     }
-    $("#runText").textContent = text;
-  };
-  tick();
-  runTimer = setInterval(tick, 1000);
+  }
+  const runText = $("#runText");
+  if (runText.textContent !== text) runText.textContent = text;
+  if (activeThinking) tickThink(activeThinking);
 }
 
 // 后台任务：状态条上一个芯片，点开看列表、输出尾巴与停止按钮
@@ -1999,7 +1993,7 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
     replay: true, // 重放路径：mode/compact 这类事件不弹提示（复核3#2，该说的卡已在历史里）
     tools: new Map(),
     subs: new Map(),
-    think: { node: null, text: "", started: 0, timer: null },
+    think: { node: null, text: "", started: 0 },
     stats: createGenerationStats(st.startedAt || Date.now()),
     getStream: () => ensureStream(), // 懒创建：首段内容到达才建节点，回答永远排在用户消息之后（复核5）
     setStream: (n) => (cur = n),
@@ -2036,10 +2030,8 @@ export async function reattachIfNeeded(sessionId, opts = {}) {
       addError("直播断了：" + e.message + "（任务在服务端多半还在跑——切走再切回来就能重接）");
     }
   } finally {
-    stopThink({ think: c.think });
+    stopThink(c);
     runStats = null;
-    clearInterval(liveStatsTimer);
-    liveStatsTimer = null;
     liveStatsEl?.remove();
     liveStatsEl = null;
     window.__abort = null;
@@ -3432,6 +3424,15 @@ export function initChat() {
   document.addEventListener("visibilitychange", () => {
     renderRunChip();
     syncJobLogPolling();
+    if (document.hidden) {
+      cancelAnimationFrame(streamFrame);
+      streamFrame = 0;
+      clearTimeout(usageSoonT);
+      usageSoonT = 0;
+    } else {
+      if (usageDirty) renderUsage();
+      if (pendingText.size || pendingThinking.size || nearBottom) requestStreamFrame();
+    }
   });
   $("#ctxCompact").onclick = () => doCompact();
   $("#attach").onclick = () => $("#file").click();
