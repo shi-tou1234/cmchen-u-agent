@@ -10,7 +10,7 @@ async function collect(gen) {
   return out;
 }
 
-test("openai-chat：请求带 function 工具与消息映射，SSE 增量与 tool_calls 拼装", async () => {
+test("[quick] openai-chat：请求带 function 工具与消息映射，SSE 增量与 tool_calls 拼装", async () => {
   let upstream;
   const up = await mockUpstream((req, res) => {
     const b = upstream.requests[0].body;
@@ -48,7 +48,7 @@ test("openai-chat：请求带 function 工具与消息映射，SSE 增量与 too
   await up.close();
 });
 
-test("openai-responses：input 映射 + function_call_output + output_item 流解析", async () => {
+test("[quick] openai-responses：input 映射 + function_call_output + output_item 流解析", async () => {
   let upstream;
   const up = await mockUpstream((req, res) => {
     const b = upstream.requests[0].body;
@@ -81,7 +81,7 @@ test("openai-responses：input 映射 + function_call_output + output_item 流�
   await up.close();
 });
 
-test("anthropic：x-api-key 头、tool_result 合并进 user、tool_use 流解析、缓存断点", async () => {
+test("[quick] anthropic：x-api-key 头、tool_result 合并进 user、tool_use 流解析、缓存断点", async () => {
   let upstream;
   const up = await mockUpstream((req, res) => {
     const b = upstream.requests[0].body;

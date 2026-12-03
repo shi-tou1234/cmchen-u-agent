@@ -29,7 +29,7 @@ async function startServer() {
   let p = PORT;
   while (!(await freePort(p))) p++;
   // 评审（测试隔离）：UA_HOME 指向临时目录，锁/钥匙库/设置/会话全部落在那里，
-  // 仓库里的真实 data/ 与 config.json 全程不被读写——run-tests 的快照还原降级为纯保险。
+  // 仓库里的真实 data/ 与 config.json 全程不被读写。
   // 从 HOME 里的 server.mjs 起（makeHome 已成套拷贝）：服务与工具共享同一份模块实例
   child = spawn(process.execPath, [path.join(HOME, "server.mjs")], {
     env: { ...process.env, UA_HOME: HOME, UA_PORT: String(p), UA_CONFIRM_TIMEOUT_MS: "1500", UA_LOCK_COOLDOWN_BASE: "1" },
@@ -69,6 +69,14 @@ function jfetch(p, opts = {}) {
 async function jjson(p, opts = {}) {
   const r = await jfetch(p, opts);
   return { status: r.status, json: await r.json().catch(() => ({})), res: r };
+}
+
+async function unlockForSuite(password) {
+  const un = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password }) });
+  assert.equal(un.status, 200, "解锁应成功");
+  const token = /ua_tok=[a-f0-9]{64}/.exec(un.res.headers.get("set-cookie") || "");
+  assert.ok(token, "应下发会话 Cookie");
+  COOKIE = token[0];
 }
 
 async function activateUp() {
@@ -124,20 +132,12 @@ async function openActivity(t) {
 }
 
 test.before(async () => {
-  if (!process.env.UA_TEST_WRAPPED) {
-    console.warn("[test] ⚠ 推荐改用 node run-tests.mjs 跑测试（自带隔离与快照兜底）。");
-  }
   // 干净的锁状态不再需要手动清：服务跑在临时 UA_HOME 里，data/ 本来就是全新的
   await startServer();
   assert.equal((await jjson("/api/lock-status")).json.setup, true, "首次应为待设置状态");
   const set = await jjson("/api/lock-set", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: TEST_PW }) });
   assert.equal(set.status, 200, "设密码应成功");
-  const un = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: TEST_PW }) });
-  assert.equal(un.status, 200, "解锁应成功");
-  const sc = un.res.headers.get("set-cookie") || "";
-  const tok = /ua_tok=([a-f0-9]{64})/.exec(sc);
-  COOKIE = tok ? `ua_tok=${tok[1]}` : "";
-  assert.ok(tok, "应下发会话 Cookie");
+  await unlockForSuite(TEST_PW);
   // 复位 provider 状态（Mock 为主），防止历史测试污染
   await jjson("/api/settings", {
     method: "POST",
@@ -220,11 +220,10 @@ test("验收L：未解锁 401、错密码 403、改密码流程", async () => {
   // SEC-006：改密后旧会话令牌必须失效
   const stale = await fetch(`${BASE}/api/settings`, { headers: { cookie: COOKIE } });
   assert.equal(stale.status, 401, "改密后旧 cookie 不该还能用");
-  const re = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "new-pw-5678" }) });
-  assert.equal(re.status, 200, "新密码可解锁");
-  const tok = /ua_tok=([a-f0-9]{64})/.exec(re.res.headers.get("set-cookie") || "");
-  assert.ok(tok, "新解锁应下发新令牌");
-  COOKIE = `ua_tok=${tok[1]}`; // 后续用例继续用新令牌
+  await unlockForSuite("new-pw-5678");
+  const restored = await jjson("/api/lock-change", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ old: "new-pw-5678", next: TEST_PW }) });
+  assert.equal(restored.status, 200, "改密码用例应恢复测试基线");
+  await unlockForSuite(TEST_PW);
 });
 
 test("端到端（验收E）：Mock 建文件 → 文件出现 + 会话 jsonl", async () => {
@@ -241,7 +240,7 @@ test("端到端（验收E）：Mock 建文件 → 文件出现 + 会话 jsonl", 
   assert.match(log, /"type":"user"/);
 });
 
-test("验收K：带图片的消息进会话日志", async () => {
+test("[quick] 验收K：带图片的消息进会话日志", async () => {
   const { events } = await chat({ message: { text: "看这张图", images: [{ mediaType: "image/png", data: png1x1 }] }, mode: "confirm" });
   assert.ok(events.some((e) => e.type === "done"));
   const sid = events.find((e) => e.type === "session").sessionId;
@@ -293,7 +292,7 @@ test("确认流：confirm 模式高危 → confirm_request → 无人批准则�
   }
 });
 
-test("确认流（批准路径）：先起请求再裁决", async () => {
+test("[quick] 确认流（批准路径）：先起请求再裁决", async () => {
   await postSettings({ autoApprove: resetAuto({ editFiles: false }) });
   try {
     fs.writeFileSync(path.join(wsDir, "cfm2.txt"), "old"); // 直接造出「已存在」，测覆盖批准
@@ -540,7 +539,7 @@ test("评审#4：长会话分页——先给尾段，更早的按游标向上补
   assert.equal(collected, tail.total, "分页拼起来必须一条不丢");
 });
 
-test("评审#5：断线重接——任务照跑、事件可补放、停止带 runId 真停", async () => {
+test("[quick] 评审#5：断线重接——任务照跑、事件可补放、停止带 runId 真停", async () => {
   const slow = await mockUpstream((req, res) => {
     setTimeout(() => {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -625,7 +624,7 @@ test("评审：便携草稿——存得回、发完清得掉", async () => {
   assert.ok(!fs.readFileSync(path.join(HOME, "data", "drafts.json"), "utf8").includes("草稿一行"), "清掉的草稿不许留在盘上");
 });
 
-test("评审：立即锁定——旧令牌作废、状态流关闭、重新解锁可用", { timeout: 8000 }, async (t) => {
+test("[quick] 评审：立即锁定——旧令牌作废、状态流关闭、重新解锁可用", { timeout: 8000 }, async (t) => {
   const feed = await openActivity(t);
   assert.equal((await feed.next()).type, "snapshot");
   const r = await jjson("/api/lock-now", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
@@ -635,11 +634,7 @@ test("评审：立即锁定——旧令牌作废、状态流关闭、重新解�
   const stale = await jjson("/api/settings");
   assert.equal(stale.status, 401, "旧令牌应已作废");
   assert.equal((await jjson("/api/activity")).status, 401);
-  // 密码此刻是验收L改过的 new-pw-5678（套件约定，改后不还原）
-  const un = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "new-pw-5678" }) });
-  const tok = /ua_tok=[a-f0-9]{64}/.exec(un.res.headers.get("set-cookie") || "");
-  assert.ok(tok, "应重新下发会话 Cookie");
-  COOKIE = tok[0];
+  await unlockForSuite(TEST_PW);
   assert.equal((await jjson("/api/settings")).status, 200);
 });
 
@@ -667,7 +662,7 @@ test("评审：检查点认工作区身份——换工作区后不许盲还原",
   }
 });
 
-test("复核#1：分页后回退/分叉按完整日志下标（_log）定位，不许错位", async () => {
+test("[quick] 复核#1：分页后回退/分叉按完整日志下标（_log）定位，不许错位", async () => {
   const sid = "s-log-idx";
   const f = path.join(HOME, "data", "sessions", sid + ".jsonl");
   const lines = [];
@@ -847,7 +842,7 @@ test("v6：密码连错会冷却，且密码跟盘不跟机器", async () => {
   const body = await blocked.json();
   assert.ok(body.cooldown > 0, "要返回冷却秒数");
   await new Promise((r) => setTimeout(r, (body.cooldown + 0.6) * 1000));
-  const back = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "new-pw-5678" }) });
+  const back = await jjson("/api/unlock", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: TEST_PW }) });
   assert.equal(back.status, 200, "冷却结束后正确密码应能解锁");
 });
 
@@ -1135,7 +1130,7 @@ async function waitFor(fn, ms = 6000) {
   }
 }
 
-test("v7 新增：@ 提及用的工作区文件索引", async () => {
+test("[quick] v7 新增：@ 提及用的工作区文件索引", async () => {
   assert.equal((await fetch(`${BASE}/api/files?q=`)).status, 401, "未解锁不得列工作区文件");
 
   fs.mkdirSync(path.join(wsDir, "src", "js"), { recursive: true });
@@ -1350,7 +1345,7 @@ test("v8 新增：撤销接口受密码锁保护，非法路径与越界读取�
   assert.match(bad.json.error, /越界|拒绝/);
 });
 
-test("v8 新增：@ 提及用的读文件接口能取内容、超大小截断、二进制拒读", async () => {
+test("[quick] v8 新增：@ 提及用的读文件接口能取内容、超大小截断、二进制拒读", async () => {
   const f = path.join(wsDir, "mention.txt");
   fs.writeFileSync(f, "这是给 @ 提及用的内容", "utf8");
   const ok = await jjson("/api/file-text?path=mention.txt");
@@ -2427,7 +2422,7 @@ test("停止 /goal 判定会取消上游，记录中止并结束这一轮", { ti
 });
 
 // 此用例关闭共享服务器，放在套件最后。
-test("收工取消进行中的请求，送出终态后服务自然退出", { timeout: 10000 }, async (t) => {
+test("[quick] 收工取消进行中的请求，送出终态后服务自然退出", { timeout: 10000 }, async (t) => {
   const requested = Promise.withResolvers();
   const up = await mockUpstream((_req, res) => { requested.resolve(); res.on("error", () => {}); });
   t.after(() => { up.server.closeAllConnections(); up.close(); });
