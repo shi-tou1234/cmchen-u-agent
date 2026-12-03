@@ -584,7 +584,13 @@ test("评审#5：断线重接——任务照跑、事件可补放、停止带 ru
     assert.ok(after.recentlyFinished, "刚跑完的要留底");
     const replay = await fetch(`${BASE}/api/chat-events?sessionId=${sid}`, { headers: { cookie: COOKIE } });
     assert.equal(replay.status, 200);
-    assert.match(await replay.text(), /"type":"session"/);
+    const rawReplay = await replay.text();
+    assert.match(rawReplay, /"type":"session"/);
+    assert.equal((rawReplay.match(/"type":"stream_end"/g) || []).length, 1, "补看已结束的任务只发一次收尾事件");
+    const tail = await fetch(`${BASE}/api/chat-events?sessionId=${sid}&since=${status.seq}`, { headers: { cookie: COOKIE } });
+    const rawTail = await tail.text();
+    assert.doesNotMatch(rawTail, /"type":"session"/, "从既有游标继续时跳过已接收的会话事件");
+    assert.match(rawTail, /"type":"done"/, "游标之后的记录仍须完整补发");
   } finally {
     slow.close();
     await postSettings({ providers: EXAMPLE_PROVIDERS, active: "Mock", workspace: wsDir });

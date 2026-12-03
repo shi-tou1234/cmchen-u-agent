@@ -14,7 +14,8 @@ import { contextInfoOf, findProvider, limitsOf, loadState, settingsReady } from 
 import { approveHook, auditLine, briefArgs, hookIsTrusted, hookPromptDenied, running, savedPrefixes, sessionCmdAllow, stashFinished } from "./perm.mjs";
 import { agentsMdOf, readMemory, readPersona, sessionLoopGuard, spillResult } from "./workspace.mjs";
 import { LOG_TYPES } from "../session-index.mjs";
-import { sendJson, sse, sseHead } from "./reply.mjs";
+import { sendJson, sseHead } from "./reply.mjs";
+import { RunFeed } from "./run-feed.mjs";
 import { pruneCheckpointsSoon, snapPathsOf } from "./checkpoints.mjs";
 import { GOAL_MAX_JUDGE, autoTitle, judgeGoal, lastGoalIn, pickAssist } from "./assist.mjs";
 import { agentRunWithOverflowRetry, autoCompactIfNeeded, compactSession, keepTokensOf, keepUserBudgetOf, patchCurrentUser } from "./compact.mjs";
@@ -49,19 +50,13 @@ async function handleChat(req, res, body) {
   if (!text && !images.length) return sendJson(res, 400, { error: "消息为空" });
 
   const abort = new AbortController();
-  // 评审 #5：任务执行与页面连接分开管。runId 标识这一轮；事件在 run.events 留底并广播给
+  // 评审 #5：任务执行与页面连接分开管。runId 标识这一轮；事件留底并广播给
   // 所有接上来的页面——原始连接断了任务照跑，刷新后可从 /api/chat-events 任意 seq 重接。
   const runId = genId("run");
-  const run = { abort, mode, runId, startedAt: Date.now(), seq: 0, events: [], clients: new Set(), primary: res };
+  const feed = new RunFeed();
+  const run = { abort, mode, runId, startedAt: Date.now(), feed };
   running.set(sessionId, run);
-  const emit = (ev) => {
-    run.seq++;
-    run.events.push({ seq: run.seq, ev });
-    try { if (!run.primary.writableEnded && !run.primary.destroyed) sse(run.primary, ev); } catch {}
-    for (const c of run.clients) {
-      try { if (!c.writableEnded && !c.destroyed) sse(c, ev); } catch {}
-    }
-  };
+  const emit = (ev) => feed.emit(ev);
   // 落日志 + 进留底 + 广播，三件事一次做对（评审复核2#3：mode/user/turn_context 也进留底，
   // 重接从 0 回放时当前轮的用户气泡才不会丢）
   const logEmit = (ev) => {
@@ -132,6 +127,7 @@ async function handleChat(req, res, body) {
   let messages = [...history, { role: "user", text: outgoingText, reminder: turnReminderText, ...(images.length ? { images } : {}) }];
   const budget = budgetOf(messages, limitsWithOverhead);
   sseHead(res); // 必须先于 logEmit：落日志与广播现在是一体的，别让首条数据裸写头
+  feed.subscribe(res);
   logEmit({ type: "mode", mode });
   logEmit({ type: "user", text, images });
   if (turnReminderText) logEmit({ type: "turn_context", text: turnReminderText }); // 与上面那条 user 成对（缓存前缀要逐字稳定）
@@ -171,7 +167,7 @@ async function handleChat(req, res, body) {
     promptOverheadTokens, // 系统提示 + 工具 schema 的固定 token 开销（PERF-001）
     checks: st.checks, // test / lint 命令（run_checks 工具与轮末自动检查共用）
     // 压缩在等模型时可以用 /goal 更新判定标准，本轮已经落盘的补充提示仍然冻结。
-    goal: run.events.findLast(({ ev }) => ev.type === "goal")?.ev.text ?? initialGoal,
+    goal: feed.events.findLast((ev) => ev.type === "goal")?.text ?? initialGoal,
     note, // 「上一轮被手动停止」的提醒（已并进 turnReminderText）
     turnReminderText, // 本轮冻结的那段（与日志里那条 turn_context 逐字一致）
     limits: limitsWithOverhead, // 当前模型的可用 token 预算（get_context_remaining 工具用它算余量）
@@ -423,12 +419,8 @@ async function handleChat(req, res, body) {
       emit({ type: "budget", budget: sessions.budget(sessionId, limitsWithOverhead), context });
     } catch {}
     emit({ type: "stream_end", sessionId, runId });
-    try { if (!res.writableEnded) res.end(); } catch {}
-    // 给重接连上来的页面也收尾；这一轮的留底转进 finishedRuns——跑完才回来的用户能补看
-    for (const c of run.clients) {
-      try { c.end(); } catch {}
-    }
-    run.clients.clear();
+    // 已连接的页面发完自己的剩余事件后收尾。刚跑完才回来的页面仍可补看。
+    feed.finish();
     stashFinished(sessionId, run);
     running.delete(sessionId);
     activityChanges.emit("change", "runs");
@@ -436,6 +428,7 @@ async function handleChat(req, res, body) {
   // 流已关，起标题在后台跑：不拖慢这轮回复，写进 titles.json 后前端下次刷会话列表就能看到
   if (!abort.signal.aborted) autoTitle(sessionId, text, replyText, provider, st).catch(() => {});
   } catch (e) {
+    feed.finish();
     if (running.delete(sessionId)) activityChanges.emit("change", "runs");
     throw e;
   }

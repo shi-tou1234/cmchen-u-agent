@@ -18,7 +18,7 @@ import { contextInfoOf, findProvider, invalidateState, limitsOf, loadState, save
 import { FREE_PATHS, TOKEN_TTL_MS, cooldownLeft, lockFail, lockHash, lockVerify, maskState, noteFail, sessionTokens, unlocked } from "./auth.mjs";
 import { dropPermPrefix, finishedRuns, running, savePermPrefix, savedPrefixes, sessionCmdAllow } from "./perm.mjs";
 import { MEMORY, PERSONA, listWorkspaceFiles, loadTitles, readMemory, readPersona, saveTitles } from "./workspace.mjs";
-import { SEC_HEADERS, readBody, sendJson, sse, sseHead } from "./reply.mjs";
+import { SEC_HEADERS, readBody, sendJson, sseHead } from "./reply.mjs";
 import { askOnce, cancelAutoTitles, lastGoal, pickAssist } from "./assist.mjs";
 import { compactSession, keepTokensOf, keepUserBudgetOf } from "./compact.mjs";
 import { handleChat } from "./chat.mjs";
@@ -250,7 +250,7 @@ export async function handleRequest(req, res, lifecycle) {
     if (req.method === "GET" && u.pathname === "/api/run-status") {
       const sessionId = u.searchParams.get("sessionId") || "";
       const run = running.get(sessionId);
-      if (run) return sendJson(res, 200, { running: true, runId: run.runId, mode: run.mode, startedAt: run.startedAt, seq: run.seq });
+      if (run) return sendJson(res, 200, { running: true, runId: run.runId, mode: run.mode, startedAt: run.startedAt, seq: run.feed.events.length });
       const fin = finishedRuns.get(sessionId);
       return sendJson(res, 200, { running: false, ...(fin ? { recentlyFinished: { runId: fin.runId, endedAt: fin.endedAt } } : {}) });
     }
@@ -258,24 +258,16 @@ export async function handleRequest(req, res, lifecycle) {
     // 会话不在跑：若 10 分钟内刚跑完，补放完整一段再收尾；都没有就明确 404。
     if (req.method === "GET" && u.pathname === "/api/chat-events") {
       const sessionId = u.searchParams.get("sessionId") || "";
-      const since = Math.max(0, Number(u.searchParams.get("since")) || 0);
+      const since = Number(u.searchParams.get("since"));
       const run = running.get(sessionId);
-      if (!run) {
-        const fin = finishedRuns.get(sessionId);
-        if (!fin) return sendJson(res, 404, { running: false, error: "这个会话现在没有在跑的任务" });
-        sseHead(res);
-        for (const it of fin.events) if (it.seq > since) sse(res, it.ev);
-        sse(res, { type: "stream_end", sessionId, runId: fin.runId, replayed: true });
-        return res.end();
-      }
+      const stream = run || finishedRuns.get(sessionId);
+      if (!stream) return sendJson(res, 404, { running: false, error: "这个会话现在没有在跑的任务" });
       sseHead(res);
-      for (const it of run.events) if (it.seq > since) sse(res, it.ev);
-      // 评审复核#3：还没裁决的审批在重接时必须重弹（已处理过的不会再进 pending；前端有同 id 去重）
-      for (const it of run.events) {
-        if (it.ev?.type === "confirm_request" && confirmGate.pending.has(it.ev.confirmId)) sse(res, it.ev);
-      }
-      run.clients.add(res);
-      res.on("close", () => run.clients.delete(res));
+      stream.feed.subscribe(res, {
+        since,
+        isPending: (id) => !!run && confirmGate.pending.has(id),
+        finalEvent: run ? undefined : { type: "stream_end", sessionId, runId: stream.runId, replayed: true },
+      });
       return;
     }
     if (req.method === "GET" && u.pathname === "/api/settings") return sendJson(res, 200, maskState(loadState()));

@@ -5,15 +5,15 @@ import path from "node:path";
 import { readJson, writeJson } from "../util.mjs";
 import { DATA } from "./runtime.mjs";
 // ---------- 会话运行态 ----------
-// sessionId → { abort, mode, runId, startedAt, seq, events:[{seq,ev}], clients:Set<res> }
-// 评审 #5：任务执行与页面连接分开管——一轮的事件在 run.events 里留底，页面刷新/断开后
+// sessionId → { abort, mode, runId, startedAt, feed }
+// 评审 #5：任务执行与页面连接分开管——一轮的事件在 feed 中留底，页面刷新/断开后
 // 走 /api/chat-events 从任意 seq 重接；原始连接断了任务照跑。
 const running = new Map();
-// 最近结束的一轮（sessionId → { runId, events, endedAt }）：跑完才回来的用户也能看到刚才发生了什么。
+// 最近结束的一轮（sessionId → { runId, feed, endedAt }）：跑完才回来的用户也能看到刚才发生了什么。
 // 只留底 10 分钟、最多 20 个会话，别把内存吃穿。
 const finishedRuns = new Map();
 function stashFinished(sessionId, run) {
-  finishedRuns.set(sessionId, { runId: run.runId, mode: run.mode, events: run.events, endedAt: Date.now() });
+  finishedRuns.set(sessionId, { runId: run.runId, mode: run.mode, feed: run.feed, endedAt: Date.now() });
   const cutoff = Date.now() - 10 * 60_000;
   for (const [k, v] of finishedRuns) {
     if (v.endedAt < cutoff || finishedRuns.size > 20) finishedRuns.delete(k);

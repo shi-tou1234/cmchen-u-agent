@@ -1,6 +1,5 @@
 // HTTP 回包工具：SSE 头 / sendJson / readBody / 安全响应头 / 日志事件白名单
 // （2026-10-15 从 server.mjs 拆出；一个功能一个文件）
-import { checkpoints } from "./runtime.mjs";
 function sseHead(res) {
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
@@ -9,7 +8,8 @@ function sseHead(res) {
   });
   res.write(":ok\n\n");
 }
-const sse = (res, obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+const sseFrame = (obj) => `data: ${JSON.stringify(obj)}\n\n`;
+const sse = (res, obj) => res.write(sseFrame(obj));
 
 /* ---------- 检查点快照的路径解析与容量收拾 ---------- */
 // 哪些工具动了哪些路径 → 交给 checkpoints 拍快照；只快照工作区/U盘目录内的路径
@@ -51,4 +51,4 @@ const SEC_HEADERS = {
   "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
 };
 
-export { SEC_HEADERS, readBody, sendJson, sse, sseHead };
+export { SEC_HEADERS, readBody, sendJson, sse, sseFrame, sseHead };
