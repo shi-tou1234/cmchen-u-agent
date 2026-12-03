@@ -82,7 +82,8 @@ export class Sessions {
     }
   }
 
-  read(id) {
+  read(id, { index = false } = {}) {
+    if (index) return this.#indexed(id, { collect: true }, (_index, _fd, events) => events);
     const f = this.fileOf(id);
     if (!fs.existsSync(f)) return [];
     return fs
@@ -105,7 +106,7 @@ export class Sessions {
     }
   }
 
-  #indexed(id, measure, read) {
+  #indexed(id, { measure = false, collect = false }, read) {
     const file = this.fileOf(id);
     let fd;
     try {
@@ -122,9 +123,10 @@ export class Sessions {
         const version = fs.fstatSync(fd);
         let index = this._indexes.get(id);
         let events;
-        if (!index?.matches(version) || (measure && !index.usage)) {
-          ({ index, events } = SessionIndex.scan(fd, version, measure));
+        if (collect || !index?.matches(version)) {
+          ({ index, events } = SessionIndex.scan(fd, version, collect || measure));
         }
+        if (measure && !index.usage) index.measure(fd, events);
         const result = read(index, fd, events);
         if (sameLogVersion(version, fs.fstatSync(fd))) {
           this.#rememberIndex(id, index);
@@ -139,7 +141,7 @@ export class Sessions {
   }
 
   page(id, { before = Infinity, limit = Infinity, beforeLog = Infinity, budgetOptions } = {}) {
-    return this.#indexed(id, !!budgetOptions, (index, fd, parsed) => {
+    return this.#indexed(id, { measure: !!budgetOptions }, (index, fd, parsed) => {
       const total = index.beforeLog(beforeLog);
       const to = Math.floor(Math.min(before, total));
       const from = Math.max(0, to - Math.floor(limit));
@@ -154,7 +156,7 @@ export class Sessions {
   }
 
   budget(id, options) {
-    return this.#indexed(id, true, (index) => budgetFromUsage(index.usage, options));
+    return this.#indexed(id, { measure: true }, (index) => budgetFromUsage(index.usage, options));
   }
 
   remove(id) {

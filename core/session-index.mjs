@@ -61,6 +61,7 @@ export class SessionIndex {
     this.interrupted = false;
     this.terminated = true;
     this.usage = null;
+    this.compact = null;
   }
 
   setVersion(version) {
@@ -92,15 +93,17 @@ export class SessionIndex {
     if (event.type === "rewind" && Number.isInteger(event.atIndex)) {
       this.visible.length = this.beforeLog(event.atIndex + 1);
     }
-    if (LOG_TYPES.has(event.type)) this.visible.push({ log, start, end });
+    const context = CONTEXT_TYPES.has(event.type);
+    if (LOG_TYPES.has(event.type)) this.visible.push({ log, start, end, context });
+    if (event.type === "compact") this.compact = { start, end, atIndex: event.atIndex };
     if (event.type === "user") this.interrupted = true;
     else if (event.type === "done" || event.type === "error") this.interrupted = false;
-    if (CONTEXT_TYPES.has(event.type)) this.usage = null;
+    if (context) this.usage = null;
   }
 
-  static scan(fd, version, measure) {
+  static scan(fd, version, collect) {
     const index = new SessionIndex(version);
-    const events = measure ? [] : null;
+    const events = collect ? [] : undefined;
     index.terminated = scanLines(fd, version.size, (buffer, start, end) => {
       const line = buffer.toString("utf8");
       if (!line.trim()) return;
@@ -108,14 +111,31 @@ export class SessionIndex {
       index.add(event, start, end);
       events?.push(event);
     });
-    if (events) index.usage = historyUsage(buildHistory(events));
     return { index, events };
+  }
+
+  measure(fd, events) {
+    if (!events) {
+      // visible 已按原日志坐标处理回退。重建这份子集时只呈现回退提示，避免重放旧坐标。
+      const from = this.compact ? this.beforeLog(this.compact.atIndex || 0) : 0;
+      const spans = this.visible.slice(from).filter((span) => span.context);
+      events = Array.from(this.#readSpans(fd, spans), (event) => event.type === "rewind" ? { type: "rewind" } : event);
+      // 只需最后一份摘要；原文范围已由索引裁好。
+      if (this.compact) {
+        const [compact] = this.#readSpans(fd, [this.compact]);
+        events.push({ ...compact, atIndex: 0 });
+      }
+    }
+    this.usage = historyUsage(buildHistory(events));
   }
 
   readPage(fd, from, to, parsed) {
     const spans = this.visible.slice(from, to);
     if (parsed) return spans.map(({ log }) => ({ ...parsed[log], _log: log }));
-    const events = [];
+    return Array.from(this.#readSpans(fd, spans), (event, i) => ({ ...event, _log: spans[i].log }));
+  }
+
+  *#readSpans(fd, spans) {
     for (let cursor = 0; cursor < spans.length;) {
       const start = spans[cursor].start;
       let end = spans[cursor].end;
@@ -128,9 +148,8 @@ export class SessionIndex {
       while (cursor < limit) {
         const span = spans[cursor++];
         const line = buffer.toString("utf8", span.start - start, span.end - start);
-        events.push({ ...parseLogEvent(line), _log: span.log });
+        yield parseLogEvent(line);
       }
     }
-    return events;
   }
 }

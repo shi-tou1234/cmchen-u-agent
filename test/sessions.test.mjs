@@ -105,3 +105,42 @@ test("FAT32 时间戳跨过两秒刻度后重新核对同大小日志", (t) => {
   assert.equal(refreshed.events[0].type, "done");
   assert.equal(refreshed.interrupted, false);
 });
+
+test("收尾预算复用索引，只读保留的上下文和最后一份摘要", (t) => {
+  const s = new Sessions(tmpDir("ua-sess-"));
+  const id = s.create();
+  const rows = [
+    { type: "user", text: "被摘要覆盖的旧内容".repeat(80_000) },
+    { type: "compact", atIndex: 1, summary: "已被替代" },
+    { type: "user", text: "保留这轮", images: [{}] },
+    { type: "turn_context", text: "时间和计划" },
+    { type: "assistant_message", text: "查看文件" },
+    { type: "tool_call", id: "t1", name: "fs_read", args: { path: "test.txt" } },
+    { type: "tool_result", id: "t1", name: "fs_read", text: "结果" },
+    { type: "compact", atIndex: 2, summary: "当前摘要", keepUsers: [{ text: "保留的用户原话" }] },
+    { type: "user", text: "被回退的旧内容".repeat(80_000) },
+    { type: "rewind", atIndex: 7 },
+  ];
+  const file = s.fileOf(id);
+  fs.writeFileSync(file, rows.map((e) => JSON.stringify(e)).join("\r\n") + "\r\n");
+  assert.deepEqual(s.read(id, { index: true }), rows);
+  s.append(id, { type: "user", text: "新消息" });
+  s.append(id, { type: "assistant_message", text: "新回复" });
+  s.append(id, { type: "done" });
+  const options = { limitTokens: 12000, overheadTokens: 15 };
+  const realRead = fs.readSync;
+  let bytes = 0;
+  t.mock.method(fs, "readSync", (...args) => {
+    const n = realRead(...args);
+    bytes += n;
+    return n;
+  });
+  const compare = () => assert.deepEqual(s.budget(id, options), budgetOf(buildHistory(s.read(id)), options));
+  compare();
+  assert.ok(bytes < 4096, `压缩和回退后只需读取活动上下文，实读 ${bytes} 字节`);
+  s.append(id, { type: "rewind", atIndex: 2 });
+  compare(); // 摘要标记本身被后续回退覆盖时，沿用完整重放的摘要选择规则。
+  fs.appendFileSync(file, '{"type":"compact","atIndex":13,"summary":"外部追加的摘要"}\n');
+  s.append(id, { type: "user", text: "接受外部追加后的下一条消息" });
+  compare();
+});

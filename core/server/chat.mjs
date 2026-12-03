@@ -74,7 +74,7 @@ async function handleChat(req, res, body) {
   // 外层兜底 catch 保证任何路径都把锁摘掉。
   try {
   // 多轮上下文：从会话日志重建历史（含 compact 摘要替换与回退裁剪），再拼上本条消息
-  const pastEvents = sessions.read(sessionId);
+  const pastEvents = sessions.read(sessionId, { index: true });
   run.startLog = pastEvents.length; // 评审复核2#3：本轮从日志哪一条开始——/api/session 据此裁掉「正在跑的这一轮」
   const history = buildHistory(pastEvents);
   const turnSeq = pastEvents.filter((e) => e.type === "user").length + 1; // 第几轮：写进快照清单，回滚时看得懂
