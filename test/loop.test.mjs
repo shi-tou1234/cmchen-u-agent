@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { runAgent } from "../core/agent-loop.mjs";
+import { Registry } from "../core/tools.mjs";
 import { freshRegistry, makeCtx, tmpDir } from "./helpers.mjs";
 
 async function collect(gen) {
@@ -11,6 +12,62 @@ async function collect(gen) {
   for await (const ev of gen) out.push(ev);
   return out;
 }
+
+test("并行工具按事件传进度，结果按调用顺序返回", { timeout: 5000 }, async (t) => {
+  const workspace = tmpDir();
+  const registry = new Registry(workspace);
+  const slow = Promise.withResolvers();
+  const progressSeen = Promise.withResolvers();
+  let emitAfterFinish;
+  registry.register({ name: "slow_read", risk: "low", parallel: true, run: () => slow.promise });
+  registry.register({
+    name: "fast_read", risk: "low", parallel: true,
+    run(_args, ctx) {
+      emitAfterFinish = ctx.emit;
+      ctx.emit({ type: "test_progress", text: "已读到一部分" });
+      const invalid = {};
+      invalid.self = invalid;
+      return invalid;
+    },
+  });
+  const setTimer = globalThis.setTimeout;
+  let pollTimers = 0;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+    if (ms === 30) pollTimers++;
+    return setTimer(callback, ms, ...args);
+  });
+
+  const calls = [{ tool: "slow_read" }, { tool: "fast_read" }];
+  const stream = runAgent({
+    provider: { protocol: "mock" },
+    messages: [{ role: "user", text: "MOCKSCRIPT:" + JSON.stringify([{ tools: calls }, { say: "读取结束" }]) }],
+    registry,
+    ctx: makeCtx({ workspace, registry }),
+  });
+  const events = [];
+  const execution = (async () => {
+    for await (const event of stream) {
+      events.push(event);
+      if (event.type === "test_progress") progressSeen.resolve();
+    }
+  })();
+  try {
+    await progressSeen.promise;
+    assert.equal(events.some((event) => event.type === "tool_result"), false);
+    await new Promise((resolve) => setImmediate(resolve));
+    emitAfterFinish({ type: "test_progress", text: "不属于本轮的迟到进度" });
+  } finally {
+    slow.resolve("读完");
+  }
+  await execution;
+
+  const results = events.filter((event) => event.type === "tool_result");
+  assert.deepEqual(results.map(({ name, ok }) => [name, ok]), [["slow_read", true], ["fast_read", false]]);
+  assert.match(results[1].text, /工具执行出错/);
+  assert.deepEqual(events.filter((event) => event.type === "test_progress").map((event) => event.text), ["已读到一部分"]);
+  assert.equal(pollTimers, 0);
+  assert.equal(events.at(-1).type, "done");
+});
 
 test("端到端：Mock 两步剧本创建文件并汇报", async () => {
   const { r } = await freshRegistry();

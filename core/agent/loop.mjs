@@ -346,23 +346,41 @@ export async function* runAgent({ provider, messages, registry, ctx }) {
 
       for (const chunk of batches) {
         ctx.signal?.throwIfAborted();
-        const q = [];
-        let settled = 0;
-        const promises = chunk.map((job) =>
-          Promise.resolve()
-            .then(() => job.tool.run(job.tc.args || {}, { ...ctx, emit: (e) => q.push(e) }))
-            .then(
-              (out) => ({ job, ok: true, text: typeof out === "string" ? out : JSON.stringify(out) }),
-              (e) => ({ job, ok: false, text: `工具执行出错：${e.message}` })
-            )
-            .then((r) => { settled++; return r; })
-        );
-        while (settled < chunk.length) {
-          if (q.length) { yield q.shift(); continue; }
-          await new Promise((r) => setTimeout(r, 30));
+        let events = [];
+        let remaining = chunk.length;
+        let waiting;
+        const wake = () => {
+          const resolve = waiting;
+          waiting = undefined;
+          resolve?.();
+        };
+        const resultsReady = Promise.all(chunk.map(async (job) => {
+          let running = true;
+          const emit = (event) => {
+            if (!running) return;
+            events.push(event);
+            wake();
+          };
+          try {
+            ctx.signal?.throwIfAborted();
+            const out = await job.tool.run(job.tc.args || {}, { ...ctx, emit });
+            return { job, ok: true, text: typeof out === "string" ? out : JSON.stringify(out) };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { job, ok: false, text: "工具执行出错：" + message };
+          } finally {
+            running = false;
+            if (--remaining === 0) wake();
+          }
+        }));
+        // 有进度或整批完成时再唤醒，结果仍按调用顺序回填。
+        while (remaining || events.length) {
+          if (!events.length) await new Promise((resolve) => { waiting = resolve; });
+          const ready = events;
+          events = [];
+          yield* ready;
         }
-        while (q.length) yield q.shift();
-        const outs = await Promise.all(promises);
+        const outs = await resultsReady;
         for (const out of outs) {
           const { idx, tc, chg, cp, note: jnote, started } = out.job;
           const ms = Date.now() - started;
