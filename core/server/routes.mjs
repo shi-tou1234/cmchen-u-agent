@@ -19,6 +19,7 @@ import { FREE_PATHS, TOKEN_TTL_MS, cooldownLeft, lockFail, lockHash, lockVerify,
 import { dropPermPrefix, finishedRuns, running, savePermPrefix, savedPrefixes, sessionCmdAllow } from "./perm.mjs";
 import { MEMORY, PERSONA, loadTitles, readMemory, readPersona, saveTitles } from "./workspace.mjs";
 import { workspaceFiles } from "./workspace-files.mjs";
+import { readFilePreview } from "./file-preview.mjs";
 import { SEC_HEADERS, readBody, sendJson, sseHead } from "./reply.mjs";
 import { askOnce, cancelAutoTitles, lastGoal, pickAssist } from "./assist.mjs";
 import { compactSession, keepTokensOf, keepUserBudgetOf } from "./compact.mjs";
@@ -484,17 +485,9 @@ export async function handleRequest(req, res, lifecycle) {
       } catch (e) {
         return sendJson(res, 400, { error: e.message });
       }
-      let stt;
-      try {
-        stt = fs.statSync(abs);
-      } catch {
-        return sendJson(res, 404, { error: "文件不存在" });
-      }
-      if (!stt.isFile()) return sendJson(res, 400, { error: "这不是文件" });
-      const MAXTEXT = 65536;
-      const buf = fs.readFileSync(abs).subarray(0, MAXTEXT);
-      if (buf.includes(0)) return sendJson(res, 400, { error: "不是文本文件" }); // 含 0 字节，按二进制处理
-      return sendJson(res, 200, { path: rel, text: buf.toString("utf8"), truncated: stt.size > MAXTEXT, bytes: stt.size });
+      const { status, ...preview } = await readFilePreview(abs);
+      if (res.destroyed) return;
+      return sendJson(res, status, status === 200 ? { path: rel, ...preview } : preview);
     }
 
     // 这条通道的能力（窗口多大、可用预算多少、支不支持思考）：设置页卡片直接展示

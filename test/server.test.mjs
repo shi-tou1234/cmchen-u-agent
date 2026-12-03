@@ -1354,10 +1354,15 @@ test("[quick] v8 新增：@ 提及用的读文件接口能取内容、超大小�
   assert.equal(ok.json.truncated, false);
 
   const big = path.join(wsDir, "mention-big.txt");
-  fs.writeFileSync(big, "x".repeat(70000), "utf8");
+  const prefix = "x".repeat(65535);
+  fs.writeFileSync(big, prefix + "汉字", "utf8");
   const cut = await jjson("/api/file-text?path=mention-big.txt");
+  assert.equal(cut.status, 200);
   assert.equal(cut.json.truncated, true, "超过 64KB 要截断并告知");
-  assert.ok(cut.json.text.length <= 65536);
+  assert.equal(cut.json.bytes, 65541);
+  assert.equal(cut.json.text, prefix, "截断落在 UTF-8 字符中间时不出现替换字符");
+  const dir = await jjson("/api/file-text?path=.");
+  assert.equal(dir.status, 400, "目录不能作为文本附件");
 
   const bin = path.join(wsDir, "mention.bin");
   fs.writeFileSync(bin, Buffer.from([65, 66, 0, 67]));
