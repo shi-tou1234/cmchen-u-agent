@@ -168,7 +168,7 @@ async function handleChat(req, res, body) {
     promptOverheadTokens, // 系统提示 + 工具 schema 的固定 token 开销（PERF-001）
     checks: st.checks, // test / lint 命令（run_checks 工具与轮末自动检查共用）
     // 压缩在等模型时可以用 /goal 更新判定标准，本轮已经落盘的补充提示仍然冻结。
-    goal: feed.events.findLast((ev) => ev.type === "goal")?.text ?? initialGoal,
+    goal: feed.lastGoal ?? initialGoal,
     note, // 「上一轮被手动停止」的提醒（已并进 turnReminderText）
     turnReminderText, // 本轮冻结的那段（与日志里那条 turn_context 逐字一致）
     limits: limitsWithOverhead, // 当前模型的可用 token 预算（get_context_remaining 工具用它算余量）

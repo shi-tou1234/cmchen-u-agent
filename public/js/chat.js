@@ -415,7 +415,7 @@ function handleEvent(ev, c) {
     case "assistant_delta": {
       clearReconnect(c); // 有内容进来了 = 重连成功
       if (c.stats) {
-        recordGeneration(c.stats, ev.delta, ev.at || Date.now());
+        recordGeneration(c.stats, ev.delta, ev.at || Date.now(), ev._firstAt);
         ensureLiveStats(c.stats); // 实时统计行：边写边滚
       }
       // 开始出正文了：把这一轮的思考块收起来，并让下一轮可以再开一块（mutate，不能整个替换，否则共享状态断了）
@@ -428,7 +428,7 @@ function handleEvent(ev, c) {
     case "reasoning_delta": {
       clearReconnect(c);
       if (c.stats) {
-        recordGeneration(c.stats, ev.delta, ev.at || Date.now());
+        recordGeneration(c.stats, ev.delta, ev.at || Date.now(), ev._firstAt);
         ensureLiveStats(c.stats);
       }
       if (!showThinking()) break;

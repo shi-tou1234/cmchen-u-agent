@@ -3,10 +3,10 @@ export function createGenerationStats(now = Date.now()) {
   return { t0: now, firstAt: 0, chars: 0, estTok: 0, genMs: 0, segStart: 0, lastAt: 0, usage: null };
 }
 
-export function recordGeneration(stats, text, at = Date.now()) {
+export function recordGeneration(stats, text, at = Date.now(), firstAt = at) {
   if (!text) return;
-  if (!stats.firstAt) stats.firstAt = at;
-  if (!stats.segStart) stats.segStart = at;
+  if (!stats.firstAt) stats.firstAt = firstAt;
+  if (!stats.segStart) stats.segStart = firstAt;
   stats.lastAt = at;
   for (const ch of text) {
     stats.chars++;

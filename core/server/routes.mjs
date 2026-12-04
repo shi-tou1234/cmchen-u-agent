@@ -252,7 +252,7 @@ export async function handleRequest(req, res, lifecycle) {
     if (req.method === "GET" && u.pathname === "/api/run-status") {
       const sessionId = u.searchParams.get("sessionId") || "";
       const run = running.get(sessionId);
-      if (run) return sendJson(res, 200, { running: true, runId: run.runId, mode: run.mode, startedAt: run.startedAt, seq: run.feed.events.length });
+      if (run) return sendJson(res, 200, { running: true, runId: run.runId, mode: run.mode, startedAt: run.startedAt, seq: run.feed.seq });
       const fin = finishedRuns.get(sessionId);
       return sendJson(res, 200, { running: false, ...(fin ? { recentlyFinished: { runId: fin.runId, endedAt: fin.endedAt } } : {}) });
     }

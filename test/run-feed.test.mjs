@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import { RunFeed } from "../core/server/run-feed.mjs";
+import { createGenerationStats, recordGeneration } from "../public/js/metrics.js";
 
 class Response extends EventEmitter {
   writes = [];
@@ -90,4 +91,30 @@ test("按游标补待审批一次，已处理的审批和已结束的流不重�
   feed.subscribe(replay, { isPending: () => false, finalEvent });
   assert.deepEqual(replay.events(), [{ ...delta, _seq: 3 }, finalEvent]);
   assert.equal(replay.writableEnded, true);
+});
+
+test("打包旧增量后，游标可以从块中间续接，保留原文、生成计时与控制事件", () => {
+  const feed = new RunFeed();
+  const fast = new Response();
+  feed.subscribe(fast);
+  const deltas = Array.from({ length: 70 }, (_, i) => ({ type: "assistant_delta", delta: `${i}汉`, at: 1000 + i }));
+  for (const delta of deltas) feed.emit(delta);
+  const stop = { type: "done", aborted: true, text: "" };
+  feed.emit(stop);
+  feed.finish();
+  assert.equal(feed.seq, 71, "合并片段不重编号");
+  assert.deepEqual(fast.events().slice(0, -1).map(({ delta }) => delta), deltas.map(({ delta }) => delta), "已连上的页面仍逐段收到文字");
+
+  const replay = new Response();
+  feed.subscribe(replay, { since: 37 });
+  const events = replay.events();
+  assert.deepEqual(events[0], {
+    type: "assistant_delta", delta: deltas.slice(37, 64).map(({ delta }) => delta).join(""), at: 1063, _firstAt: 1037, _seq: 64,
+  });
+  assert.equal(events.slice(0, -1).map(({ delta }) => delta).join(""), deltas.slice(37).map(({ delta }) => delta).join(""));
+  assert.deepEqual(events.at(-1), { ...stop, _seq: 71 });
+  const stats = createGenerationStats(900);
+  for (const ev of events.slice(0, -1)) recordGeneration(stats, ev.delta, ev.at, ev._firstAt);
+  assert.equal(stats.firstAt, 1037);
+  assert.equal(stats.lastAt, 1069);
 });
