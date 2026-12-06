@@ -109,6 +109,7 @@ test("budgetOf / estTokens", () => {
   assert.equal(estTokens("12345"), 2);
   // 中日韩字符按 1 字 1 token 估（旧版按 2.5 字/token 一律折算，中文场景会低估）
   assert.equal(estTokens("你好世界"), 4);
+  assert.equal(estTokens("日a韩🙂全角！"), 6);
   assert.ok(estTokens("中".repeat(100)) > estTokens("x".repeat(100)));
   // 预算按传入的模型额度算；不传就用兜底额度
   const b = budgetOf([{ role: "user", text: "x".repeat(60000) }], { limitTokens: 10000 });

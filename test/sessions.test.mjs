@@ -25,7 +25,7 @@ test("REL-001：半行 JSONL（断电/拔盘）读取不炸，坏行标记后跳
   assert.ok(msgs.every((m) => m.role !== "user" || !String(m.text).includes("写到一半")));
 });
 
-test("REL-001：空行与只有空白的行被忽略", () => {
+test("REL-001：忽略空白行，跨块读取标题时不扫描后续日志", (t) => {
   const dir = tmpDir("ua-sess-");
   const s = new Sessions(dir);
   const id = s.create("s");
@@ -33,6 +33,23 @@ test("REL-001：空行与只有空白的行被忽略", () => {
   const evs = s.read(id);
   assert.equal(evs.length, 1);
   assert.equal(evs[0].type, "user");
+  assert.equal(s.list()[0].title, "ok");
+
+  const file = s.fileOf(id);
+  const text = "开头🧭" + "中文".repeat(2000);
+  const head = " \r\n" + JSON.stringify({ type: "user", text }) + "\r\n";
+  fs.writeFileSync(file, head + '{"type":"done"}\n'.repeat(8000));
+  const readSync = fs.readSync;
+  let bytes = 0;
+  t.mock.method(fs, "readSync", (...args) => {
+    const count = readSync(...args);
+    bytes += count;
+    return count;
+  });
+  assert.equal(s.list()[0].title, text.slice(0, 40));
+  assert.ok(bytes >= Buffer.byteLength(head) && bytes < Buffer.byteLength(head) + 8192);
+  fs.writeFileSync(file, '{"type":"user","text":"无换行"}');
+  assert.equal(s.list()[0].title, "无换行");
 });
 
 test("会话索引保留旧日志坐标、回退区间和完整上下文预算", () => {

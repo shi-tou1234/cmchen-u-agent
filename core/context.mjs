@@ -2,11 +2,13 @@
 
 // token 估算：中日韩字符基本 1 字 = 1 token，其余文字约 3.6 字符 = 1 token。
 // （原来一律按 2.5 字/token 估，中文场景会低估、代码场景会高估，两个方向都影响压缩时机）
-// 逐字符 CJK_RE.test 在大会话里是热点（PERF-002）：改成一次性全局匹配，行为不变、常数小一截。
-const CJK_G = /[\u2E80-\uD7FF\uF900-\uFAFF\uFF00-\uFFEF]/g;
+// 按连续片段匹配，避免长篇中文为每个字符分配一个数组元素。
+const CJK_RUNS = /[\u2E80-\uD7FF\uF900-\uFAFF\uFF00-\uFFEF]+/g;
 export function estTokens(text) {
   const s = String(text ?? "");
-  const cjk = (s.match(CJK_G) || []).length;
+  const runs = s.match(CJK_RUNS);
+  let cjk = 0;
+  if (runs) for (const run of runs) cjk += run.length;
   return Math.ceil(cjk + (s.length - cjk) / 3.6);
 }
 

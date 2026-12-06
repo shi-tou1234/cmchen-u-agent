@@ -30,19 +30,19 @@ function fill(fd, buffer, offset, length) {
 }
 
 // 冷读一遍物理行。偏移按字节计算，跨块的长行只在完整后解码。
-function scanLines(fd, size, visit) {
-  const buffer = Buffer.allocUnsafe(Math.min(READ_BLOCK, size));
+function scanLines(fd, size, visit, blockSize = READ_BLOCK) {
+  const buffer = Buffer.allocUnsafe(Math.min(blockSize, size));
   let start = 0;
   let fragments = [];
-  for (let offset = 0; offset < size; offset += READ_BLOCK) {
-    const length = Math.min(READ_BLOCK, size - offset);
+  for (let offset = 0; offset < size; offset += blockSize) {
+    const length = Math.min(blockSize, size - offset);
     fill(fd, buffer, offset, length);
     const chunk = buffer.subarray(0, length);
     let cursor = 0;
     for (let end; (end = chunk.indexOf(10, cursor)) !== -1;) {
       const tail = chunk.subarray(cursor, end);
       const line = fragments.length ? Buffer.concat([...fragments, tail]) : tail;
-      visit(line, start, offset + end);
+      if (visit(line, start, offset + end) === false) return false;
       fragments = [];
       cursor = end + 1;
       start = offset + cursor;
@@ -51,6 +51,17 @@ function scanLines(fd, size, visit) {
   }
   if (fragments.length) visit(Buffer.concat(fragments), start, size);
   return start === size;
+}
+
+export function firstLogLine(fd, size) {
+  let first = "";
+  scanLines(fd, size, (buffer) => {
+    const line = buffer.toString("utf8");
+    if (!line.trim()) return;
+    first = line;
+    return false;
+  }, 8192);
+  return first;
 }
 
 export class SessionIndex {

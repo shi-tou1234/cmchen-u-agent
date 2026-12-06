@@ -3,27 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { nowTs } from "./util.mjs";
 import { budgetFromUsage } from "./context.mjs";
-import { parseLogEvent, sameLogVersion, SessionIndex } from "./session-index.mjs";
+import { firstLogLine, parseLogEvent, sameLogVersion, SessionIndex } from "./session-index.mjs";
 
 const MAX_INDEXES = 8;
 const MAX_INDEXED_EVENTS = 160_000;
 
 // 只读文件头部取首行标题：会话一多，列表每次都整读所有日志太亏（U 盘上尤其）
-function firstLineTitle(fp) {
+function firstLineTitle(fp, size) {
   try {
     const fd = fs.openSync(fp, "r");
     try {
-      const buf = Buffer.alloc(8192);
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      const chunk = buf.subarray(0, n).toString("utf8");
-      const first = chunk.split("\n").find((l) => l.trim());
-      if (first && chunk.includes("\n")) {
-        const ev = JSON.parse(first);
-        return ev?.text?.slice(0, 40) || "";
-      }
-      // 8KB 里没有换行 = 首行超长或被截断（罕见）：退回整读
-      const full = fs.readFileSync(fp, "utf8").split("\n").find((l) => l.trim());
-      const ev = full && JSON.parse(full);
+      const first = firstLogLine(fd, size);
+      const ev = first && JSON.parse(first);
       return ev?.text?.slice(0, 40) || "";
     } finally {
       fs.closeSync(fd);
@@ -188,7 +179,7 @@ export class Sessions {
         const st = fs.statSync(fp);
         let hit = this._headCache.get(f);
         if (!hit || hit.mtimeMs !== st.mtimeMs || hit.size !== st.size) {
-          hit = { mtimeMs: st.mtimeMs, size: st.size, title: firstLineTitle(fp) };
+          hit = { mtimeMs: st.mtimeMs, size: st.size, title: firstLineTitle(fp, st.size) };
           this._headCache.set(f, hit);
         }
         return { id: f.replace(/\.jsonl$/, ""), title: hit.title, mtime: st.mtimeMs, size: st.size };
