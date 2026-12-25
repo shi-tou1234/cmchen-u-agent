@@ -2,6 +2,7 @@
 import { api, net } from "./api.js";
 import { createActivityFeed } from "./activity.js";
 import { S } from "./state.js";
+import { indexSessions, visibleSessions, selectedCount, toggleVisible } from "./session-list.js";
 import { $, $$, askConfirm, el, esc, icon, toast, relTime } from "./ui.js";
 import { initTheme } from "./theme.js";
 import * as chat from "./chat.js";
@@ -23,7 +24,11 @@ async function refreshSessions() {
   try {
     const sessions = await api.sessions();
     if (!S.ready || seq !== listSeq) return;
-    allSessions = sessions;
+    allSessions = indexSessions(sessions);
+    if (sessSelect) {
+      const ids = new Set(allSessions.map(s => s.id));
+      for (const id of sessSelect) if (!ids.has(id)) sessSelect.delete(id);
+    }
   } catch { return; }
   renderSessionList();
 }
@@ -58,22 +63,8 @@ function syncActivity() {
 
 function renderSessionList() {
   const box = $("#sessList");
-  const q = $("#sessSearch").value.trim().toLowerCase();
-  const list = allSessions
-    .filter((s) => !s.id.startsWith("sub-"))
-    .filter((s) => {
-      if (!q) return true;
-      return (s.title || "").toLowerCase().includes(q);
-    })
-    // 排序纪律（学 ZCode）：运行中的会话钉最前；其余按时间倒序；时间相同用 id 兜底——
-    // 不能让流式事件频繁改 mtime 时两行来回跳
-    .sort((a, b) => {
-      const runA = runningSids.has(a.id) || (a.id === S.sessionId && S.sending) ? 1 : 0;
-      const runB = runningSids.has(b.id) || (b.id === S.sessionId && S.sending) ? 1 : 0;
-      if (runA !== runB) return runB - runA;
-      if (b.mtime !== a.mtime) return b.mtime - a.mtime;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
+  const q = $("#sessSearch").value.trim();
+  const list = visibleSessions(allSessions, q, runningSids, S.sending ? S.sessionId : null);
   // 原来这里有 `.slice(0, 50)`：只渲染前 50 条。问题是「全选」选的就是渲染出来的那些——
   // 一百多条会话时，全选只删掉 50 条，刷新后剩下的又顶上来，看着就像"删了没删掉"（领导 2026-10-16 报）。
   // 现在全量渲染；屏幕外的行靠 .sess 的 content-visibility 跳过布局，几百条也不卡。
@@ -81,28 +72,20 @@ function renderSessionList() {
   const managing = !!sessSelect;
   const ops = $("#sessOps");
   ops.classList.toggle("man", managing);
-  if (managing) {
-    const nEl = $("#sessOpsN");
-    nEl.textContent = `已选 ${sessSelect.size}/${list.length}`; // 侧栏只有 265px：短写，完整意思放 title
-    nEl.title = `已选 ${sessSelect.size} 条，共 ${list.length} 条（搜索只筛显示，全选选的是筛选后的）`;
-    $("#sessOpsAll").textContent = list.length && sessSelect.size >= list.length ? "取消" : "全选"; // 侧栏窄：两字就够
-
-    $("#sessOpsDel").disabled = !sessSelect.size;
-    $("#sessOpsExport").disabled = !sessSelect.size;
-  }
-
-  refreshSessionCount(allSessions.filter((s) => !s.id.startsWith("sub-")).length);
+  if (managing) updateSelectionControls();
+  refreshSessionCount(allSessions.length);
   if (!list.length) {
     box.innerHTML = `<div class="sess-empty">${q ? t("side.noMatch") : t("side.empty") + "<br>" + t("side.emptyHint")}</div>`;
     return;
   }
 
-  const now = new Date();
-  const isToday = (ms) => new Date(ms).toDateString() === now.toDateString();
-  const today = list.filter((s) => isToday(s.mtime));
-  const older = list.filter((s) => !isToday(s.mtime));
+  const day = new Date().toDateString();
+  const today = [], older = [];
+  for (const session of list) {
+    (new Date(session.mtime).toDateString() === day ? today : older).push(session);
+  }
 
-  const row = (s) => `<div class="sess ${s.id === S.sessionId ? "on" : ""} ${managing ? "man" : ""} ${sessSelect?.has(s.id) ? "sel" : ""}" data-id="${esc(s.id)}">
+  const row = (s) => `<div class="sess ${s.id === S.sessionId ? "on" : ""} ${managing ? "man" : ""} ${sessSelect?.has(s.id) ? "sel" : ""}" data-id="${esc(s.id)}"${managing ? ` role="checkbox" tabindex="0" aria-checked="${sessSelect.has(s.id)}"` : ""}>
       ${managing ? `<span class="sess-check">${sessSelect.has(s.id) ? "✓" : ""}</span>` : icon("message", "ic ic-sm")}
       ${runningSids.has(s.id) ? `<span class="run-dot" title="这一轮还在跑（点开可接上实时进度）"></span>` : ""}
       <span class="t" title="${esc(s.title || "新会话")}">${esc(s.title || "新会话")}</span>
@@ -113,25 +96,41 @@ function renderSessionList() {
   box.innerHTML =
     (today.length ? `<div class="sess-group">今天</div>` + today.map(row).join("") : "") +
     (older.length ? `<div class="sess-group">更早 · ${relTime(older[0]?.mtime || 0)}</div>` + older.map(row).join("") : "");
+}
 
-  $$(".sess", box).forEach((n) => {
-    const id = n.dataset.id;
-    n.onclick = (e) => {
-      if (sessSelect) {
-        // 批量模式：点哪条就勾哪条
-        sessSelect.has(id) ? sessSelect.delete(id) : sessSelect.add(id);
-        renderSessionList();
-        return;
-      }
-      const act = e.target.closest("[data-act]");
-      if (act) return;
-      loadSession(id);
-    };
-    if (!managing) {
-      n.querySelector('[data-act="rename"]').onclick = (e) => { e.stopPropagation(); renameRow(n, id); };
-      n.querySelector('[data-act="del"]').onclick = (e) => { e.stopPropagation(); deleteRow(n, id); };
-    }
-  });
+function updateSelectionControls() {
+  const shown = selectedCount(sessVisible, sessSelect);
+  const n = $("#sessOpsN");
+  n.textContent = `已选 ${sessSelect.size}`;
+  n.title = `当前列表选中 ${shown}/${sessVisible.length} 条，筛选范围外另选中 ${sessSelect.size - shown} 条`;
+  $("#sessOpsAll").disabled = !sessVisible.length;
+  $("#sessOpsAll").textContent = shown && shown === sessVisible.length ? "取消" : "全选";
+  $("#sessOpsDel").disabled = !sessSelect.size;
+  $("#sessOpsExport").disabled = !sessSelect.size;
+}
+
+function updateCheck(row) {
+  const checked = sessSelect.has(row.dataset.id);
+  row.classList.toggle("sel", checked);
+  row.setAttribute("aria-checked", String(checked));
+  row.querySelector(".sess-check").textContent = checked ? "✓" : "";
+}
+
+function onSessionClick(e) {
+  const row = e.target.closest(".sess");
+  if (!row || row.querySelector("input")) return;
+  const id = row.dataset.id;
+  if (sessSelect) {
+    if (sessSelect.has(id)) sessSelect.delete(id);
+    else sessSelect.add(id);
+    updateCheck(row);
+    updateSelectionControls();
+    return;
+  }
+  const act = e.target.closest("[data-act]")?.dataset.act;
+  if (act === "rename" && !row.dataset.confirm) renameRow(row, id);
+  else if (act === "del") deleteRow(row, id);
+  else if (!act) loadSession(id);
 }
 
 function setManage(on) {
@@ -143,9 +142,10 @@ async function deleteSelectedSessions() {
   const ids = [...(sessSelect || [])];
   if (!ids.length) return;
   // 用应用内确认框：window.confirm 会被「不再显示此对话框」勾选或扩展静默掐掉，表现为点了没反应
+  const hidden = ids.length - selectedCount(sessVisible, sessSelect);
   const yes = await askConfirm({
     title: `删除选中的 ${ids.length} 条会话？`,
-    body: "不可恢复（它们对应的检查点也会一起清掉）。",
+    body: (hidden ? `其中 ${hidden} 条不在当前筛选结果中。` : "") + "不可恢复（它们对应的检查点也会一起清掉）。",
     okText: "删除",
     danger: true,
   });
@@ -167,7 +167,7 @@ async function deleteSelectedSessions() {
   }
   delBtn.textContent = label;
   const touchedCurrent = ids.includes(S.sessionId) && !failedIds.has(S.sessionId);
-  sessSelect.clear();
+  sessSelect?.clear();
   toast(
     failedIds.size ? `${ids.length - failedIds.size} 条已删除，${failedIds.size} 条没删掉（多半是这一轮没停下来：等它超时结束再删一次）` : `已删除 ${ids.length} 条会话`,
     failedIds.size ? "err" : "ok"
@@ -183,8 +183,9 @@ async function exportSelectedSessions() {
   if (!ids.length) return toast("先勾几条会话再导出", "err");
   const parts = ["# u-agent 会话导出", `> ${new Date().toLocaleString("zh-CN")} · 共 ${ids.length} 条`, ""];
   let done = 0;
+  const byId = new Map(allSessions.map(s => [s.id, s]));
   for (const id of ids) {
-    const meta = allSessions.find((x) => x.id === id);
+    const meta = byId.get(id);
     let j;
     try { j = await api.session(id, undefined, "all"); } catch { continue; } // 复核2#4：批量导出同样要全量
     done++;
@@ -227,6 +228,7 @@ function renameRow(node, id) {
     refreshSessions();
   };
   inp.onkeydown = (e) => {
+    if (e.isComposing) return;
     if (e.key === "Enter") { e.preventDefault(); done(true); }
     if (e.key === "Escape") done(false);
   };
@@ -235,13 +237,25 @@ function renameRow(node, id) {
 
 function deleteRow(node, id) {
   const cur = $(`.sess[data-id="${CSS.escape(id)}"]`) || node;
+  const button = cur.querySelector('[data-act="del"]');
+  const label = cur.querySelector(".t");
+  const title = label.textContent;
   cur.dataset.confirm = "1";
-  cur.querySelector('[data-act="del"]').style.cssText = "background:var(--danger-soft);color:var(--danger)";
-  cur.querySelector(".t").textContent = "再点一次确认删除";
-  let timer = setTimeout(() => { cur.dataset.confirm = ""; refreshSessions(); }, 2600);
-  cur.querySelector('[data-act="del"]').onclick = async (e) => {
+  button.style.cssText = "background:var(--danger-soft);color:var(--danger)";
+  label.textContent = "再点一次确认删除";
+  // 超时立即撤掉确认回调，无须为还原一行重新请求会话清单。
+  const reset = () => {
+    cur.dataset.confirm = "";
+    button.onclick = null;
+    button.disabled = false;
+    button.style.cssText = "";
+    label.textContent = title;
+  };
+  const timer = setTimeout(reset, 2600);
+  button.onclick = async (e) => {
     e.stopPropagation();
     clearTimeout(timer);
+    button.disabled = true;
     let err = null;
     for (let i = 0; i < 2; i++) {
       try {
@@ -258,7 +272,7 @@ function deleteRow(node, id) {
     }
     if (err) {
       // 说真话：删失败就把原因摆出来（原先 catch 吞掉还谎报"已删除"——领导报"无法删除对话"的一半在这）
-      cur.dataset.confirm = "";
+      reset();
       refreshSessions();
       toast(err?.message || "删除失败", "err");
       return;
@@ -365,16 +379,30 @@ function bindGlobal() {
   window.addEventListener("pageshow", syncActivity);
   // 导航
   $("#newChat").onclick = newChat;
-  $("#sessSearch").addEventListener("input", renderSessionList);
+  $("#sessList").addEventListener("click", onSessionClick);
+  $("#sessList").addEventListener("keydown", e => {
+    if (!sessSelect || !e.target.matches(".sess") || (e.key !== " " && e.key !== "Enter")) return;
+    e.preventDefault();
+    if (!e.repeat) onSessionClick(e);
+  });
+  const search = $("#sessSearch");
+  let lastQuery = search.value;
+  const filterSessions = (e) => {
+    if (e.isComposing || lastQuery === search.value) return;
+    lastQuery = search.value;
+    renderSessionList();
+  };
+  search.addEventListener("input", filterSessions);
+  search.addEventListener("compositionend", filterSessions);
   $("#sessManage").onclick = () => setManage(!sessSelect);
   $("#sessOpsDone").onclick = () => setManage(false);
   $("#sessOpsDel").onclick = () => deleteSelectedSessions();
   $("#sessOpsExport").onclick = () => exportSelectedSessions();
   $("#sessOpsAll").onclick = () => {
     if (!sessSelect) return;
-    if (sessSelect.size >= sessVisible.length) sessSelect.clear();
-    else for (const s of sessVisible) sessSelect.add(s.id);
-    renderSessionList();
+    toggleVisible(sessVisible, sessSelect);
+    $$(".sess", $("#sessList")).forEach(updateCheck);
+    updateSelectionControls();
   };
   $("#gearBtn").onclick = () => openSettings();
   $("#gearTop").onclick = () => openSettings();
