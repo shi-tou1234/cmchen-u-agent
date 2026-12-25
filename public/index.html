@@ -152,13 +152,13 @@
 
     <label class="side-search">
       <svg class="ic"><use href="#i-search"/></svg>
-      <input id="sessSearch" data-i18n-ph="side.search" placeholder="搜索会话" autocomplete="off">
+      <input id="sessSearch" type="search" aria-label="搜索会话标题或编号" aria-controls="sessList" data-i18n-ph="side.search" placeholder="搜索会话" autocomplete="off">
     </label>
 
     <div class="sess-ops" id="sessOps">
       <button id="sessManage" data-i18n="side.manage" title="多选：批量删除 / 导出">管理</button>
       <span class="sess-ops-manage">
-        <b id="sessOpsN" data-i18n="side.selected">已选 0</b>
+        <b id="sessOpsN" role="status" data-i18n="side.selected">已选 0</b>
         <button id="sessOpsAll" data-i18n="side.all">全选</button>
         <button id="sessOpsExport" data-i18n="side.export">导出</button>
         <button id="sessOpsDel" class="danger" data-i18n="side.delete">删除</button>
